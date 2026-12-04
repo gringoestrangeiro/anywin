@@ -101,6 +101,9 @@ static void set_overlapped(void *ov, uint32_t status, uint64_t bytes)
 void aw_iocp_complete(HANDLE file, void *ov, uint32_t status, uint64_t bytes)
 {
     set_overlapped(ov, status, bytes);
+    /* an hEvent with its low bit set asks for the event only: no completion packet */
+    if (ov && ((uintptr_t)*(HANDLE *)((char *)ov + 24) & 1))
+        return;
     HANDLE port = NULL;
     uint64_t key = 0;
     struct iocp *q = NULL;
@@ -196,8 +199,15 @@ API(kernel32, HANDLE, CreateIoCompletionPort, (HANDLE file, HANDLE existing, ULO
         }
         return h;
     }
-    if (!existing || !iocp_get(existing) || !io_handle_valid(file))
+    if (!io_handle_valid(file) || (existing && !iocp_get(existing)))
         return (aw_set_last_error(ERR_INVALID_HANDLE), NULL);
+    if (!existing) { /* no port given: create one and associate the handle with it in one call */
+        HANDLE port = __aw_kernel32_CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, threads);
+        if (!port)
+            return NULL;
+        aw_iocp_associate(file, port, (uint64_t)key);
+        return port;
+    }
     aw_iocp_associate(file, existing, (uint64_t)key);
     return existing;
 }
@@ -324,4 +334,15 @@ int aw_iocp_skip_success(HANDLE file)
         }
     pthread_mutex_unlock(&assoc_lock);
     return skip;
+}
+
+/* A read or write with an OVERLAPPED that finished before returning: the result goes into the
+ * OVERLAPPED, its event is set and, when the handle is associated with a completion port, a packet
+ * is queued, as Windows does for a request that completes at once. A success leaves the port alone
+ * under FILE_SKIP_COMPLETION_PORT_ON_SUCCESS. */
+void aw_overlapped_done(HANDLE file, void *ov, uint32_t status, uint64_t bytes)
+{
+    if (!ov)
+        return;
+    aw_iocp_complete(status == 0 && aw_iocp_skip_success(file) ? NULL : file, ov, status, bytes);
 }

@@ -39,7 +39,8 @@ relying on them. Corrections with a commit and date are welcome as a PR to this 
 - Game controllers and haptics. DirectInput sees only the system keyboard and mouse.
 - XAudio2.
 - IME.
-- Overlapped I/O.
+- Asynchronous overlapped I/O on files and pipes. Overlapped `ReadFile`/`WriteFile` requests complete
+  before the call returns; the OVERLAPPED, its event and the completion port are then updated as on Windows.
 - COM beyond the basics.
 - Direct3D without DXVK. With DXVK only D3D11 is tested; shared resources, GDI interop on DXGI
   surfaces and exclusive fullscreen are missing.

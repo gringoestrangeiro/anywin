@@ -304,6 +304,16 @@ API(kernel32, HANDLE, ReOpenFile, (HANDLE file, DWORD access, DWORD share, DWORD
     return __aw_kernel32_CreateFileA(*path, access, share, NULL, 3 /* OPEN_EXISTING */, flags, NULL);
 }
 
+int aw_fd_seekable(int fd)
+{
+    struct stat st;
+    return fstat(fd, &st) == 0 && (S_ISREG(st.st_mode) || S_ISBLK(st.st_mode));
+}
+
+/* OVERLAPPED: Offset and OffsetHigh at +16 and +20. The request is carried out before the call
+ * returns. On a file it reads at that offset and, as on a handle opened without
+ * FILE_FLAG_OVERLAPPED, leaves the file pointer after the bytes read; pipes and character devices
+ * have no position, so the offset is ignored there. */
 API(kernel32, BOOL, ReadFile, (HANDLE h, void *buf, DWORD n, DWORD *nread, void *ov))
 {
     if (nread)
@@ -312,27 +322,27 @@ API(kernel32, BOOL, ReadFile, (HANDLE h, void *buf, DWORD n, DWORD *nread, void 
     if (fd < 0)
         return fail(ERR_INVALID_HANDLE), FALSE;
     ssize_t r;
-    if (ov) {
-        /* OVERLAPPED: Offset and OffsetHigh are at +16 and +20; the call is synchronous */
+    if (ov && aw_fd_seekable(fd)) {
         uint64_t off = *(uint32_t *)((char *)ov + 16) | ((uint64_t)*(uint32_t *)((char *)ov + 20) << 32);
         do
             r = pread(fd, buf, n, (off_t)off);
         while (r < 0 && errno == EINTR);
+        if (r >= 0)
+            lseek(fd, (off_t)(off + (uint64_t)r), SEEK_SET);
     } else {
         do
             r = read(fd, buf, n);
         while (r < 0 && errno == EINTR);
     }
     if (r < 0) {
-        fail_errno();
+        int e = errno;
+        aw_overlapped_done(h, ov, 0xC0000185u /* STATUS_IO_DEVICE_ERROR */, 0);
+        aw_set_last_error(aw_errno_to_win(e));
         return FALSE;
-    }
-    if (ov) { /* OVERLAPPED result: Internal = status 0, InternalHigh = bytes transferred */
-        *(uint64_t *)((char *)ov + 0) = 0;
-        *(uint64_t *)((char *)ov + 8) = (uint64_t)r;
     }
     if (nread)
         *nread = (DWORD)r;
+    aw_overlapped_done(h, ov, 0, (uint64_t)r);
     return TRUE;
 }
 

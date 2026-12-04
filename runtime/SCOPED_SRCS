@@ -51,6 +51,7 @@ runtime/toolhelp.c
 runtime/k32_file.c
 runtime/k32_misc.c
 runtime/k32_locale.c
+runtime/k32_codepage.c
 runtime/k32_proc.c
 runtime/k32_pipe.c
 runtime/k32_comm.c
@@ -131,6 +132,7 @@ runtime/ws2_addr.c
 runtime/ole32_stream.c
 runtime/shell32_misc.c
 runtime/shlwapi.c
+runtime/shlwapi_path.c
 runtime/user32_hook.c
 runtime/user32_string.c
 runtime/user32_layered.c

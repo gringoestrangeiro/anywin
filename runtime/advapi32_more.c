@@ -189,75 +189,156 @@ API(advapi32, LONG, RegFlushKey, (HKEY hkey))
     return 0;
 }
 
-/* RegGetValue: open the subkey (if any), read the value, filter by the RRF_RT_* type mask. */
+/* RegGetValue: open the subkey (if any) and read the whole value, then apply what RegGetValue adds
+ * to RegQueryValueEx:
+ *  - REG_EXPAND_SZ is expanded and reported as REG_SZ unless RRF_NOEXPAND is given (asking for
+ *    RRF_RT_REG_EXPAND_SZ without RRF_NOEXPAND is ERROR_INVALID_PARAMETER, except within RRF_RT_ANY);
+ *  - the (expanded) type must be one of the RRF_RT_* types asked for, else ERROR_UNSUPPORTED_TYPE
+ *    (no type at all asked for: every existing value is unsupported); REG_BINARY read through
+ *    RRF_RT_DWORD or RRF_RT_QWORD must be 4 or 8 bytes long, else ERROR_DATATYPE_MISMATCH;
+ *  - strings always come back NUL-terminated;
+ *  - RRF_ZEROONFAILURE clears the caller's buffer when the call fails.
+ * The result is then copied with the usual size rules (ERROR_MORE_DATA and the needed size). */
 #define RRF_RT_REG_MASK 0x0000FFFFu
+#define RRF_RT_REG_EXPAND_SZ 0x00000004u
+#define RRF_SUBKEY_WOW6464KEY 0x00010000u
+#define RRF_SUBKEY_WOW6432KEY 0x00020000u
+#define RRF_NOEXPAND 0x10000000u
 #define RRF_ZEROONFAILURE 0x20000000u
+#define ERR_MORE_DATA_L 234
+#define ERR_DATATYPE_MISMATCH 1629
+#define ERR_UNSUPPORTED_TYPE 1630
 
 BOOL WINAPI __aw_kernel32_CloseHandle(HANDLE h);
 LONG WINAPI __aw_advapi32_RegOpenKeyExA(HKEY hkey, LPCSTR sub, DWORD opts, DWORD sam, HKEY *out);
 LONG WINAPI __aw_advapi32_RegQueryValueExA(HKEY hkey, LPCSTR name, DWORD *reserved, DWORD *type, BYTE *data,
                                            DWORD *cb);
+DWORD WINAPI __aw_kernel32_ExpandEnvironmentStringsW(const WCHAR *src, WCHAR *dst, DWORD n);
+DWORD WINAPI __aw_kernel32_ExpandEnvironmentStringsA(const char *src, char *dst, DWORD n);
 
-static LONG rrf_filter(DWORD flags, DWORD t, LONG r, void *data, DWORD *cb)
+/* Reads the whole value into a malloc'd buffer with room for a terminator (wide: 2 bytes). */
+static LONG reg_read_whole(HKEY key, const void *value, int wide, DWORD *type, uint8_t **out, DWORD *size)
 {
-    if (r == 0 && (flags & RRF_RT_REG_MASK) && !((1u << t) & (flags & RRF_RT_REG_MASK))) {
-        if ((flags & RRF_ZEROONFAILURE) && data && cb)
-            memset(data, 0, *cb);
-        return 2; /* ERROR_FILE_NOT_FOUND: the value exists but is not of a requested type */
+    DWORD t = 0, cb = 0;
+    LONG r;
+    for (int tries = 0; tries < 4; tries++) {
+        r = wide ? __aw_advapi32_RegQueryValueExW(key, value, NULL, &t, NULL, &cb)
+                 : __aw_advapi32_RegQueryValueExA(key, value, NULL, &t, NULL, &cb);
+        if (r)
+            return r;
+        uint8_t *buf = malloc((size_t)cb + 4);
+        if (!buf)
+            return 8; /* ERROR_NOT_ENOUGH_MEMORY */
+        DWORD got = cb;
+        r = wide ? __aw_advapi32_RegQueryValueExW(key, value, NULL, &t, buf, &got)
+                 : __aw_advapi32_RegQueryValueExA(key, value, NULL, &t, buf, &got);
+        if (r == ERR_MORE_DATA_L) { /* changed in between: read the new size */
+            free(buf);
+            continue;
+        }
+        if (r) {
+            free(buf);
+            return r;
+        }
+        memset(buf + got, 0, 4);
+        *type = t;
+        *out = buf;
+        *size = got;
+        return 0;
     }
     return r;
 }
 
-static LONG reg_get_value_w(HKEY hkey, const WCHAR *subkey, const WCHAR *value, DWORD flags, DWORD *type, void *data,
-                            DWORD *cb)
-{
-    HKEY key = hkey;
-    DWORD t = 0;
-    LONG r = 0;
-    if (subkey && *subkey) {
-        r = __aw_advapi32_RegOpenKeyExW(hkey, subkey, 0, 0x20019 /* KEY_READ */, &key);
-        if (r)
-            return r;
-    }
-    r = __aw_advapi32_RegQueryValueExW(key, value, NULL, &t, data, cb);
-    if (r == 0 && type)
-        *type = t;
-    r = rrf_filter(flags, t, r, data, cb);
-    if (key != hkey)
-        __aw_kernel32_CloseHandle(key);
-    return r;
-}
+static int is_str_type(DWORD t) { return t == 1 || t == 2 || t == 7; } /* REG_SZ, REG_EXPAND_SZ, REG_MULTI_SZ */
 
-static LONG reg_get_value_a(HKEY hkey, const char *subkey, const char *value, DWORD flags, DWORD *type, void *data,
-                            DWORD *cb)
+static LONG reg_get_value(HKEY hkey, const void *subkey, const void *value, int wide, DWORD flags, DWORD *type,
+                          void *data, DWORD *cb)
 {
+    if ((data && !cb) ||
+        ((flags & RRF_RT_REG_EXPAND_SZ) && !(flags & RRF_NOEXPAND) &&
+         (flags & RRF_RT_REG_MASK) != RRF_RT_REG_MASK) ||
+        (flags & (RRF_SUBKEY_WOW6464KEY | RRF_SUBKEY_WOW6432KEY)) ==
+            (RRF_SUBKEY_WOW6464KEY | RRF_SUBKEY_WOW6432KEY))
+        return ERR_INVALID_PARAMETER;
+    DWORD cap = data && cb ? *cb : 0;
     HKEY key = hkey;
-    DWORD t = 0;
     LONG r = 0;
-    if (subkey && *subkey) {
-        r = __aw_advapi32_RegOpenKeyExA(hkey, subkey, 0, 0x20019, &key);
+    int has_sub = subkey && (wide ? *(const WCHAR *)subkey != 0 : *(const char *)subkey != 0);
+    if (has_sub) {
+        r = wide ? __aw_advapi32_RegOpenKeyExW(hkey, subkey, 0, 0x20019 /* KEY_READ */, &key)
+                 : __aw_advapi32_RegOpenKeyExA(hkey, subkey, 0, 0x20019, &key);
         if (r)
-            return r;
+            goto out;
     }
-    r = __aw_advapi32_RegQueryValueExA(key, value, NULL, &t, data, cb);
-    if (r == 0 && type)
-        *type = t;
-    r = rrf_filter(flags, t, r, data, cb);
+    DWORD t = 0, size = 0;
+    uint8_t *val = NULL;
+    r = reg_read_whole(key, value, wide, &t, &val, &size);
     if (key != hkey)
         __aw_kernel32_CloseHandle(key);
+    if (r)
+        goto out;
+    DWORD unit = wide ? 2 : 1;
+    if (t == 2 && !(flags & RRF_NOEXPAND)) { /* REG_EXPAND_SZ -> REG_SZ */
+        DWORD n = wide ? __aw_kernel32_ExpandEnvironmentStringsW((const WCHAR *)val, NULL, 0)
+                       : __aw_kernel32_ExpandEnvironmentStringsA((const char *)val, NULL, 0);
+        uint8_t *x = malloc((size_t)n * unit + 4);
+        if (!x) {
+            free(val);
+            r = 8;
+            goto out;
+        }
+        n = wide ? __aw_kernel32_ExpandEnvironmentStringsW((const WCHAR *)val, (WCHAR *)x, n)
+                 : __aw_kernel32_ExpandEnvironmentStringsA((const char *)val, (char *)x, n);
+        free(val);
+        val = x;
+        size = n * unit; /* n counts the terminator */
+        t = 1;
+    }
+    if (is_str_type(t)) { /* NUL-terminate (REG_MULTI_SZ: end with the empty string) */
+        int need_units = t == 7 ? 2 : 1;
+        size -= size % unit; /* an odd byte count in a wide string: drop the half character */
+        DWORD units = size / unit;
+        int have = 0;
+        while (have < need_units && units > (DWORD)have &&
+               (wide ? ((WCHAR *)val)[units - 1 - have] == 0 : val[units - 1 - have] == 0))
+            have++;
+        size += (DWORD)(need_units - have) * unit; /* reg_read_whole left zeroed room */
+    }
+    if (type)
+        *type = t;
+    int wanted = t < 16 ? ((1u << t) & flags) != 0 : (flags & RRF_RT_REG_MASK) == RRF_RT_REG_MASK;
+    if (!wanted) {
+        r = ERR_UNSUPPORTED_TYPE;
+    } else if (t == 3 && (((flags & RRF_RT_REG_MASK) == 0x18 && size != 4) ||
+                          ((flags & RRF_RT_REG_MASK) == 0x48 && size != 8))) {
+        r = ERR_DATATYPE_MISMATCH; /* REG_BINARY read as RRF_RT_DWORD / RRF_RT_QWORD must have that size */
+    } else if (!data) {
+        if (cb)
+            *cb = size;
+    } else if (cap < size) {
+        *cb = size;
+        r = ERR_MORE_DATA_L;
+    } else {
+        memcpy(data, val, size);
+        *cb = size;
+    }
+    free(val);
+out:
+    if (r && (flags & RRF_ZEROONFAILURE) && data && cap)
+        memset(data, 0, cap);
     return r;
 }
 
 API(advapi32, LONG, RegGetValueW, (HKEY hkey, LPCWSTR subkey, LPCWSTR value, DWORD flags, DWORD *type, void *data,
                                    DWORD *cb))
 {
-    return reg_get_value_w(hkey, subkey, value, flags, type, data, cb);
+    return reg_get_value(hkey, subkey, value, 1, flags, type, data, cb);
 }
 
 API(advapi32, LONG, RegGetValueA, (HKEY hkey, LPCSTR subkey, LPCSTR value, DWORD flags, DWORD *type, void *data,
                                    DWORD *cb))
 {
-    return reg_get_value_a(hkey, subkey, value, flags, type, data, cb);
+    return reg_get_value(hkey, subkey, value, 0, flags, type, data, cb);
 }
 
 /* SystemFunction036 (RtlGenRandom): fill the buffer from the kernel's random source. */

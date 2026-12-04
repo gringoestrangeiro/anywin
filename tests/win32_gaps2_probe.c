@@ -77,7 +77,7 @@ static void test_regget(void)
     cb = sizeof out;
     type = 0;
     r = RegGetValueA(HKEY_CURRENT_USER, "Software\\anywin_gaps2", "Dword", RRF_RT_REG_SZ, &type, out, &cb);
-    check(r == ERROR_FILE_NOT_FOUND, "RegGetValueA type filter");
+    check(r == ERROR_UNSUPPORTED_TYPE, "RegGetValueA type filter");
 
     WCHAR *sub = L"Software\\anywin_gaps2", *val = L"Str";
     WCHAR wout[32];

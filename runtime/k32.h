@@ -80,6 +80,11 @@ void aw_set_std_handle(int which, HANDLE h);
 int aw_pipe_name(const char *win);
 HANDLE aw_pipe_open(const char *win, DWORD access, DWORD disp);
 
+/* ---- k32_codepage.c: single-byte code pages (1252, 437, 1251, 28591, ...) ---- */
+int aw_sbcs_known(UINT cp);
+int aw_sbcs_to_w(UINT cp, DWORD flags, const char *src, int srclen, WCHAR *dst, int dstlen);
+int aw_w_to_sbcs(UINT cp, const WCHAR *src, int srclen, char *dst, int dstlen, const char *defchar, BOOL *used);
+
 /* ---- k32_iocp.c: completion ports and overlapped I/O completion ---- */
 void aw_iocp_close(aw_object *o);
 void aw_iocp_associate(HANDLE file, HANDLE iocp, uint64_t key);
@@ -88,5 +93,9 @@ void aw_iocp_dissociate(HANDLE file);
  * the handle is associated with (none: only the event is signalled). */
 void aw_iocp_complete(HANDLE file, void *ov, uint32_t status, uint64_t bytes);
 int aw_iocp_skip_success(HANDLE file); /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS is in effect */
+/* Completes a ReadFile/WriteFile OVERLAPPED that finished synchronously: result, event, port packet. */
+void aw_overlapped_done(HANDLE file, void *ov, uint32_t status, uint64_t bytes);
+/* positioned I/O applies to this descriptor (a regular file or block device, not a pipe or tty) */
+int aw_fd_seekable(int fd);
 
 #endif
