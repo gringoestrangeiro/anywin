@@ -6,10 +6,10 @@ Inventory: **Microsoft.Windows.SDK.Win32Metadata 71.0.45-preview** ([release](ht
 
 | Metric | Implemented | Total | Coverage |
 |---|---:|---:|---:|
-| Windows APIs | 1,962 | 18,319 | 10.71% |
-| Windows APIs in started modules | 1,962 | 8,977 | 21.86% |
-| Sample-program imports | 1,936 | 1,936 | 100.00% |
-| Runtime exports (including C runtime) | 3,436 | 3,436 | 100.00% |
+| Windows APIs | 2,006 | 18,319 | 10.95% |
+| Windows APIs in started modules | 2,006 | 8,977 | 22.35% |
+| Sample-program imports | 1,965 | 1,965 | 100.00% |
+| Runtime exports (including C runtime) | 3,527 | 3,527 | 100.00% |
 
 The first map section is the full Win32 inventory. The second zooms in on the modules where anywin has started. Green means an implementation exists in the runtime; grey means the function is known but not implemented. The third section is the union of imports across the sample programs, so it answers a different question: whether those particular programs can resolve everything they import.
 
@@ -25,6 +25,7 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `gdiplus` | 629 | 91 | 14.5% |
 | `ws2_32` | 160 | 73 | 45.6% |
 | `winmm` | 176 | 64 | 36.4% |
+| `shlwapi` | 360 | 47 | 13.1% |
 | `crypt32` | 229 | 30 | 13.1% |
 | `secur32` | 89 | 26 | 29.2% |
 | `bcrypt` | 59 | 25 | 42.4% |
@@ -46,7 +47,6 @@ The first map section is the full Win32 inventory. The second zooms in on the mo
 | `comctl32` | 115 | 5 | 4.3% |
 | `winhttp` | 59 | 4 | 6.8% |
 | `usp10` | 40 | 4 | 10.0% |
-| `shlwapi` | 360 | 3 | 0.8% |
 | `cfgmgr32` | 239 | 3 | 1.3% |
 | `dnsapi` | 65 | 2 | 3.1% |
 | `propsys` | 218 | 1 | 0.5% |
@@ -350,7 +350,8 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `gdi32` | 40 | `AddFontResourceW.part.0`, `D3DKMTCheckVidPnExclusiveOwnership`, `D3DKMTCloseAdapter`, `D3DKMTCreateDCFromMemory`, `D3DKMTCreateDevice`, `D3DKMTCreateKeyedMutex`, `D3DKMTCreateKeyedMutex2`, `D3DKMTCreateSynchronizationObject` … (+32) |
 | `gdiplus` | 5 | `GdipCreateBitmapFromGdiDib.part.0`, `GdipCreateBitmapFromResource.part.0`, `GdipGet##Name`, `GdipInitializePalette.cold`, `GdipSet##Name` |
 | `iphlpapi` | 1 | `GetIfTable2Ex.part.0` |
-| `kernel32` | 14 | `DelayLoadFailureHook`, `FindFirstFileExA.part.0`, `FreeEnvironmentStrings`, `GetComputerNameExW.part.0`, `GetEnvironmentStringsA`, `GetFullPathNameA.part.0`, `GetTempFileNameA.part.0`, `GetTempFileNameW.part.0` … (+6) |
+| `kernel32` | 58 | `DelayLoadFailureHook`, `FindFirstFileExA.part.0`, `FreeEnvironmentStrings`, `GetComputerNameExW.part.0`, `GetEnvironmentStringsA`, `GetFullPathNameA.part.0`, `GetTempFileNameA.part.0`, `GetTempFileNameW.part.0` … (+50) |
+| `mod` | 1 | `name` |
 | `msvcp140` | 244 | `??0" IOSN "IEAA@XZ`, `??0" SBN "IEAA@XZ`, `??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ`, `??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z`, `??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z`, `??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z`, `??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ`, `??0_Lockit@std@@QEAA@H@Z` … (+236) |
 | `msvcrt` | 825 | `??0exception@@QEAA@AEBQEBDH@Z`, `??0exception@@QEAA@AEBV0@@Z`, `??1exception@@UEAA@XZ`, `??1type_info@@UEAA@XZ`, `??2@YAPEAX_K@Z`, `??3@YAXPEAX@Z`, `??3@YAXPEAX_K@Z`, `??_U@YAPEAX_K@Z` … (+817) |
 | `ntdll` | 18 | `LdrRegisterDllNotification`, `LdrUnregisterDllNotification`, `NtWriteFile`, `RtlAddVectoredContinueHandler`, `RtlAddVectoredExceptionHandler`, `RtlCaptureContext`, `RtlDllShutdownInProgress`, `RtlGetVersion` … (+10) |
@@ -358,7 +359,7 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `quserex` | 3 | `QueueUserAPCEx`, `QueueUserAPCEx_Fini`, `QueueUserAPCEx_Init` |
 | `setupapi` | 3 | `CM_Get_Device_IDA`, `CM_Get_Parent`, `CM_Locate_DevNodeA` |
 | `shcore` | 3 | `GetDpiForMonitor`, `GetProcessDpiAwareness`, `SetProcessDpiAwareness` |
-| `shlwapi` | 2 | `PathCanonicalizeA.part.0`, `PathCanonicalizeW.part.0` |
+| `shlwapi` | 4 | `PathCanonicalizeA.part.0`, `PathCanonicalizeW.part.0`, `PathFindFileNameA.part.0`, `PathFindFileNameW.part.0` |
 | `steamclient64` | 12 | `Breakpad_SteamMiniDumpInit`, `Breakpad_SteamSetAppID`, `Breakpad_SteamSetSteamID`, `Breakpad_SteamWriteMiniDumpSetComment`, `Breakpad_SteamWriteMiniDumpUsingExceptionInfoWithBuildId`, `CreateInterface`, `Steam_BGetCallback`, `Steam_FreeLastCallback` … (+4) |
 | `user32` | 3 | `EnumChildWindows.part.0`, `EnumDisplayDevicesA.part.0`, `TranslateMessage.part.0` |
 | `userenv` | 1 | `GetUserProfileDirectoryW.part.0` |
@@ -377,6 +378,7 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `build/Calculator.exe` | 59 | 59 | 100.0% |
 | `build/StartupSentinel.exe` | 190 | 190 | 100.0% |
 | `build/advapi32_crypt_probe.exe` | 63 | 63 | 100.0% |
+| `build/advapi32_regget_probe.exe` | 55 | 55 | 100.0% |
 | `build/bcrypt_probe.exe` | 74 | 74 | 100.0% |
 | `build/bench_cpu.exe` | 48 | 48 | 100.0% |
 | `build/core_clip_probe.exe` | 78 | 78 | 100.0% |
@@ -422,8 +424,11 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `build/gdiplus_probe.exe` | 148 | 148 | 100.0% |
 | `build/hello_console.exe` | 46 | 46 | 100.0% |
 | `build/hello_gui.exe` | 68 | 68 | 100.0% |
+| `build/k32_codepage_probe.exe` | 52 | 52 | 100.0% |
 | `build/k32_files_time_probe.exe` | 68 | 68 | 100.0% |
 | `build/k32_more_probe.exe` | 155 | 155 | 100.0% |
+| `build/k32_overlapped_probe.exe` | 64 | 64 | 100.0% |
+| `build/k32_thread_priority_probe.exe` | 70 | 70 | 100.0% |
 | `build/k32_threadpool_probe.exe` | 56 | 56 | 100.0% |
 | `build/mmdevapi_probe.exe` | 58 | 58 | 100.0% |
 | `build/msvcp_basic/probe.exe` | 97 | 97 | 100.0% |
@@ -437,6 +442,7 @@ These runtime exports are either C runtime names or functions that Microsoft's m
 | `build/perf_sync.exe` | 68 | 68 | 100.0% |
 | `build/putty.exe` | 348 | 348 | 100.0% |
 | `build/schannel/schannel_probe.exe` | 57 | 57 | 100.0% |
+| `build/shlwapi_path_probe.exe` | 81 | 81 | 100.0% |
 | `build/steam_api/game/probe.exe` | 60 | 60 | 100.0% |
 | `build/stk_gl_sdl.d/probe.exe` | 380 | 380 | 100.0% |
 | `build/tuxkart/build-x86_64/bin/supertuxkart.exe` | 618 | 618 | 100.0% |

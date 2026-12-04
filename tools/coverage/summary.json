@@ -1,5 +1,5 @@
 {
- "generated": "2026-12-04T22:26:22Z",
+ "generated": "2026-12-04T22:41:34Z",
  "inventory": {
   "source": "Microsoft.Windows.SDK.Win32Metadata",
   "version": "71.0.45-preview",
@@ -10,27 +10,27 @@
   "functions": 18319
  },
  "win32_coverage": {
-  "implemented": 1962,
+  "implemented": 2006,
   "total": 18319,
-  "pct": 10.71
+  "pct": 10.95
  },
  "started_modules": {
-  "implemented": 1962,
+  "implemented": 2006,
   "total": 8977,
-  "pct": 21.86
+  "pct": 22.35
  },
  "runtime": {
-  "exports": 3436,
-  "modules": 46,
-  "matched": 1962,
-  "outside_inventory": 1474
+  "exports": 3527,
+  "modules": 47,
+  "matched": 2006,
+  "outside_inventory": 1521
  },
  "sample_imports": {
-  "covered": 1936,
-  "total": 1936,
+  "covered": 1965,
+  "total": 1965,
   "pct": 100.0
  },
- "sample_programs": 85,
+ "sample_programs": 90,
  "module_rows": [
   {
    "module": "kernel32",
@@ -86,6 +86,13 @@
    "apis": 176,
    "implemented": 64,
    "pct": 36.36,
+   "started": true
+  },
+  {
+   "module": "shlwapi",
+   "apis": 360,
+   "implemented": 47,
+   "pct": 13.06,
    "started": true
   },
   {
@@ -233,13 +240,6 @@
    "apis": 40,
    "implemented": 4,
    "pct": 10.0,
-   "started": true
-  },
-  {
-   "module": "shlwapi",
-   "apis": 360,
-   "implemented": 3,
-   "pct": 0.83,
    "started": true
   },
   {
@@ -2277,6 +2277,12 @@
    "pct": 100.0
   },
   {
+   "program": "build/advapi32_regget_probe.exe",
+   "imports": 55,
+   "covered": 55,
+   "pct": 100.0
+  },
+  {
    "program": "build/bcrypt_probe.exe",
    "imports": 74,
    "covered": 74,
@@ -2547,6 +2553,12 @@
    "pct": 100.0
   },
   {
+   "program": "build/k32_codepage_probe.exe",
+   "imports": 52,
+   "covered": 52,
+   "pct": 100.0
+  },
+  {
    "program": "build/k32_files_time_probe.exe",
    "imports": 68,
    "covered": 68,
@@ -2556,6 +2568,18 @@
    "program": "build/k32_more_probe.exe",
    "imports": 155,
    "covered": 155,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_overlapped_probe.exe",
+   "imports": 64,
+   "covered": 64,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_thread_priority_probe.exe",
+   "imports": 70,
+   "covered": 70,
    "pct": 100.0
   },
   {
@@ -2634,6 +2658,12 @@
    "program": "build/schannel/schannel_probe.exe",
    "imports": 57,
    "covered": 57,
+   "pct": 100.0
+  },
+  {
+   "program": "build/shlwapi_path_probe.exe",
+   "imports": 81,
+   "covered": 81,
    "pct": 100.0
   },
   {
@@ -2850,8 +2880,55 @@
    "GetVolumePathNameW.part.0",
    "K32GetModuleBaseNameA.part.0",
    "K32GetModuleBaseNameW.part.0",
+   "PathAddBackslashA",
+   "PathAddBackslashW",
+   "PathAppendA",
+   "PathAppendW",
+   "PathCombineA",
+   "PathCombineW",
+   "PathFileExistsA",
+   "PathFileExistsW",
+   "PathFindExtensionA",
+   "PathFindExtensionW",
+   "PathFindFileNameA",
+   "PathFindFileNameW",
+   "PathGetArgsA",
+   "PathGetArgsW",
+   "PathIsFileSpecA",
+   "PathIsFileSpecW",
+   "PathIsRelativeA",
+   "PathIsRelativeW",
+   "PathIsRootA",
+   "PathIsRootW",
+   "PathIsUNCA",
+   "PathIsUNCW",
+   "PathQuoteSpacesA",
+   "PathQuoteSpacesW",
+   "PathRemoveArgsA",
+   "PathRemoveArgsW",
+   "PathRemoveBackslashA",
+   "PathRemoveBackslashW",
+   "PathRemoveBlanksA",
+   "PathRemoveBlanksW",
+   "PathRemoveExtensionA",
+   "PathRemoveExtensionW",
+   "PathRemoveFileSpecA",
+   "PathRemoveFileSpecW",
+   "PathRenameExtensionA",
+   "PathRenameExtensionW",
+   "PathStripPathA",
+   "PathStripPathW",
+   "PathStripToRootA",
+   "PathStripToRootW",
+   "PathUnquoteSpacesA",
+   "PathUnquoteSpacesW",
    "__C_specific_handler",
    "__chkstk",
+   "name",
+   "name##A",
+   "name##W"
+  ],
+  "mod": [
    "name"
   ],
   "msvcp140": [
@@ -3980,7 +4057,9 @@
   ],
   "shlwapi": [
    "PathCanonicalizeA.part.0",
-   "PathCanonicalizeW.part.0"
+   "PathCanonicalizeW.part.0",
+   "PathFindFileNameA.part.0",
+   "PathFindFileNameW.part.0"
   ],
   "steamclient64": [
    "Breakpad_SteamMiniDumpInit",
