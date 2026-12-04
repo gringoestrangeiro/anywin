@@ -80,6 +80,11 @@ void aw_set_std_handle(int which, HANDLE h);
 int aw_pipe_name(const char *win);
 HANDLE aw_pipe_open(const char *win, DWORD access, DWORD disp);
 
+/* ---- k32_codepage.c: single-byte code pages (1252, 437, 1251, 28591, ...) ---- */
+int aw_sbcs_known(UINT cp);
+int aw_sbcs_to_w(UINT cp, DWORD flags, const char *src, int srclen, WCHAR *dst, int dstlen);
+int aw_w_to_sbcs(UINT cp, const WCHAR *src, int srclen, char *dst, int dstlen, const char *defchar, BOOL *used);
+
 /* ---- k32_iocp.c: completion ports and overlapped I/O completion ---- */
 void aw_iocp_close(aw_object *o);
 void aw_iocp_associate(HANDLE file, HANDLE iocp, uint64_t key);

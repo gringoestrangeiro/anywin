@@ -1150,17 +1150,20 @@ API(kernel32, BOOL, IsDBCSLeadByte, (BYTE ch))
     return FALSE;
 }
 
-/* MB_ERR_INVALID_CHARS and MB_PRECOMPOSED are accepted and ignored: invalid UTF-8 bytes always
- * decode as Latin-1 (PLAN-CORE §4 rule 5). */
+/* For UTF-8, MB_ERR_INVALID_CHARS and MB_PRECOMPOSED are accepted and ignored: invalid UTF-8 bytes
+ * always decode as Latin-1 (PLAN-CORE §4 rule 5). Single-byte Windows and DOS code pages go through
+ * the tables in k32_codepage.c. */
 API(kernel32, INT, MultiByteToWideChar, (UINT cp, DWORD flags, const char *src, INT srclen, WCHAR *dst, INT dstlen))
 {
-    (void)flags;
-    if (!cp_is_utf8(cp) || !src || !srclen || dstlen < 0) {
+    int sbcs = !cp_is_utf8(cp) && aw_sbcs_known(cp);
+    if ((!cp_is_utf8(cp) && !sbcs) || !src || !srclen || dstlen < 0) {
         aw_set_last_error(87);
         return 0;
     }
     if (srclen < 0)
         srclen = (INT)strlen(src) + 1; /* the terminator is converted and counted */
+    if (sbcs)
+        return aw_sbcs_to_w(cp, flags, src, srclen, dst, dstlen);
     INT need = aw_u2w_buf(src, srclen, NULL, 0);
     if (!dst || !dstlen)
         return need;
@@ -1176,15 +1179,17 @@ API(kernel32, INT, WideCharToMultiByte,
     (UINT cp, DWORD flags, const WCHAR *src, INT srclen, char *dst, INT dstlen, const char *defchar, BOOL *used))
 {
     (void)flags;
-    (void)defchar;
+    int sbcs = !cp_is_utf8(cp) && aw_sbcs_known(cp);
     if (used)
         *used = FALSE; /* UTF-8 encodes every UTF-16 unit, so the default character is never used */
-    if (!cp_is_utf8(cp) || !src || !srclen || dstlen < 0) {
+    if ((!cp_is_utf8(cp) && !sbcs) || !src || !srclen || dstlen < 0) {
         aw_set_last_error(87);
         return 0;
     }
     if (srclen < 0)
         srclen = (INT)aw_wcslen(src) + 1;
+    if (sbcs)
+        return aw_w_to_sbcs(cp, src, srclen, dst, dstlen, defchar, used);
     INT need = aw_w2u_buf(src, srclen, NULL, 0);
     if (!dst || !dstlen)
         return need;
