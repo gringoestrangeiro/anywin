@@ -1015,9 +1015,12 @@ API(kernel32, HANDLE, GetStdHandle, (DWORD which))
     return INVALID_HANDLE_VALUE;
 }
 
+/* Writes complete before returning. With an OVERLAPPED, a file is written at its Offset/OffsetHigh
+ * (both 0xFFFFFFFF: at the end of the file) and the file pointer is left after the data, as on a
+ * handle opened without FILE_FLAG_OVERLAPPED; pipes and devices ignore the offset. The result then
+ * goes to the OVERLAPPED, its event and the handle's completion port (aw_overlapped_done). */
 API(kernel32, BOOL, WriteFile, (HANDLE h, const void *buf, DWORD n, DWORD *written, void *ov))
 {
-    /* no overlapped I/O: writes complete before returning, so ov only receives the final result */
     if (written)
         *written = 0;
     int fd = aw_handle_fd(h);
@@ -1025,10 +1028,21 @@ API(kernel32, BOOL, WriteFile, (HANDLE h, const void *buf, DWORD n, DWORD *writt
         aw_set_last_error(6);
         return FALSE;
     }
+    int positioned = ov && aw_fd_seekable(fd);
+    uint64_t off = 0;
+    if (positioned) {
+        uint32_t lo = *(uint32_t *)((char *)ov + 16), hi = *(uint32_t *)((char *)ov + 20);
+        if (lo == 0xFFFFFFFFu && hi == 0xFFFFFFFFu) { /* FILE_WRITE_TO_END_OF_FILE */
+            off_t end = lseek(fd, 0, SEEK_END);
+            off = end < 0 ? 0 : (uint64_t)end;
+        } else {
+            off = lo | ((uint64_t)hi << 32);
+        }
+    }
     const uint8_t *p = buf;
     DWORD done = 0;
     while (done < n) {
-        ssize_t w = write(fd, p + done, n - done);
+        ssize_t w = positioned ? pwrite(fd, p + done, n - done, (off_t)(off + done)) : write(fd, p + done, n - done);
         if (w < 0) {
             if (errno == EINTR)
                 continue;
@@ -1037,11 +1051,15 @@ API(kernel32, BOOL, WriteFile, (HANDLE h, const void *buf, DWORD n, DWORD *writt
         }
         done += (DWORD)w;
     }
+    if (positioned)
+        lseek(fd, (off_t)(off + done), SEEK_SET);
     if (written)
         *written = done;
     if (ov) {
-        *(uint64_t *)((char *)ov + 0) = done == n ? 0 : 5; /* STATUS_ACCESS_DENIED for a short write */
-        *(uint64_t *)((char *)ov + 8) = done;
+        DWORD err = done == n ? 0 : aw_get_last_error();
+        aw_overlapped_done(h, ov, done == n ? 0 : 0xC0000185u /* STATUS_IO_DEVICE_ERROR */, done);
+        if (err)
+            aw_set_last_error(err);
     }
     return done == n;
 }

@@ -88,5 +88,9 @@ void aw_iocp_dissociate(HANDLE file);
  * the handle is associated with (none: only the event is signalled). */
 void aw_iocp_complete(HANDLE file, void *ov, uint32_t status, uint64_t bytes);
 int aw_iocp_skip_success(HANDLE file); /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS is in effect */
+/* Completes a ReadFile/WriteFile OVERLAPPED that finished synchronously: result, event, port packet. */
+void aw_overlapped_done(HANDLE file, void *ov, uint32_t status, uint64_t bytes);
+/* positioned I/O applies to this descriptor (a regular file or block device, not a pipe or tty) */
+int aw_fd_seekable(int fd);
 
 #endif
