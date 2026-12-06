@@ -10,7 +10,13 @@ runtime/modules.c
 runtime/menu.c
 runtime/controls/button.c
 runtime/controls/common.c
+runtime/plat.c
+runtime/keys.c
 runtime/x11.c
+runtime/wayland.c
+runtime/wayland-client.c
+runtime/wayland_proto.c
+runtime/wayland_xkb.c
 runtime/font.c
 runtime/msvcrt.c
 runtime/printf.c

@@ -32,6 +32,19 @@ the memory, ran as one process instead of nine, and took 17 MB on disk instead o
 | **SuperTuxKart 1.5** | Partial | OpenGL; no game controllers |
 | **PuTTY** | Partial | Config dialog and SSH sessions |
 
+- x86-64 Linux with an X server (Xorg, or XWayland on a Wayland desktop) or a Wayland compositor
+  for GUI programs. On a Wayland session the program is a native Wayland client; on X11 it talks the
+  X11 protocol directly. `ANYWIN_BACKEND=x11|wayland` forces one.
+- To build anywin and relink programs: a C compiler (gcc; `CC` selects another), GNU make,
+  binutils, and the static C library (`libc.a`: part of `glibc` on Arch, `libc6-dev` on
+  Debian/Ubuntu, `glibc-static` on Fedora).
+- To run a relinked program: nothing for an ordinary program, which is a static ELF. Programs that
+  use OpenGL, Vulkan (including Direct3D through DXVK) or sound load the host's `libGL`,
+  `libvulkan`, `libX11` / `libxcb` and `libpulse-simple`.
+- To run the tests: MinGW-w64 (`x86_64-w64-mingw32-gcc`), Xvfb and xdotool; some tests also use
+  clang, ImageMagick 7 (`magick`), metacity and Mesa's lavapipe. A test whose tools are missing is
+  skipped.
+
 Setup steps for each program, what works, and what is known to be broken:
 **[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)**.
 
@@ -49,9 +62,13 @@ build/anywin todo.exe -o todo
 With your own program:
 
 ```sh
-build/anywin --list app.exe       # which imports (and managed P/Invokes) are implemented, which DLLs get bundled
-build/anywin app.exe -o app       # relink; DLLs next to the exe are bundled automatically
-./app
+build/anywin --list app.exe            # which imports (and managed P/Invokes) are implemented, which DLLs get bundled
+build/anywin app.exe -o app            # relink (DLLs next to the exe are bundled automatically)
+./app                                  # a native X11 or Wayland program, whichever the session has
+build/anywin --bundle-all app.exe      # also every .dll/.pyd in the exe's folder tree (plugins,
+                                       # Python extension modules: loaded by computed path)
+ANYWIN_DEBUG=1 ./app                   # also log failed GetProcAddress / LoadLibrary lookups
+ANYWIN_STRICT=1 ./app                  # exit at the first unimplemented function instead
 ```
 
 For a game, [`tools/preflight`](tools/preflight/README.md) does this in a window: point it at the game
@@ -124,16 +141,56 @@ disk.
 
 ## How it works
 
-1. **At relink time**, `anywin` reads the PE, follows its imports into the DLLs next to it, binds each
-   import to another bundled module or to anywin's own implementation, applies relocations, and links
-   everything into one ELF.
-2. **The runtime** implements Win32 in C: kernel32, user32, gdi32, the C and C++ runtimes, exception
-   handling, the registry, sockets, DirectInput, DirectSound, Vulkan and more, for both 64-bit and
-   32-bit programs.
-3. **Windows and input** go through anywin's own X11 client, and text through its own font rasterizer,
-   so an ordinary program needs no host libraries: the result is a static ELF.
-4. **GPU and sound** are the exception. The drivers exist only as host shared libraries, so programs
-   that use OpenGL, Vulkan (DXVK) or audio load them at run time.
+1. `anywin` reads the PE and follows its imports (regular and delay-load) into the DLLs in the
+   exe's folder, each module's imports searched in its own folder first (Windows' altered
+   search path). Every import is bound at relink time either to another bundled module or to
+   `__aw_<dll>_<function>` in the runtime. Image bases are assigned and relocations applied
+   at relink time, and the result is linked into one ELF together with `libanywin.o`. The runtime
+   is compiled with `-ffunction-sections -fdata-sections` and the link runs `--gc-sections`, so the
+   ELF keeps only the runtime code the program reaches: the Wayland protocol interfaces the backend
+   never binds and the other unreached, unexported code are dropped at relink time. The
+   `aw_exports` GetProcAddress table keeps every exported function. Modules
+   from subfolders keep their relative path, so `LoadLibrary("...\\sub\\x.pyd")` and
+   `GetModuleFileName` see the same files as on Windows.
+2. The runtime (`runtime/`) implements Win32 in C, using the Windows calling convention
+   (`ms_abi`) at the boundary. It covers kernel32, msvcrt/UCRT, user32, gdi32, advapi32 (a
+   file-backed registry), ws2_32, shell32, winmm, setupapi, opengl32 (WGL over GLX), vulkan-1,
+   the MSVC C++ standard library (`msvcp140`: iostreams, library exceptions, threads,
+   `std::exception_ptr`), structured exception handling, and MSVC C++ exception handling
+   (`__CxxFrameHandler3`/`4` catch blocks and destructors, RTTI, `/EHa`, translators), all on x86-64
+   and x86, and hosts .NET apphosts (CoreCLR). MinGW C++ exceptions work through the same SEH.
+3. Windows, input, clipboard and the system tray go through a hand-written wire-protocol client
+   (X11, and the Wayland one in `runtime/wayland.c`), and text through a small TrueType rasterizer,
+   so ordinary programs need no X11, Wayland or font libraries and the output is a static ELF. The
+   backend is chosen at run time: Wayland when a compositor answers, X11 otherwise, and
+   `ANYWIN_BACKEND=x11` or `ANYWIN_BACKEND=wayland` forces one. On Wayland the X11 client is not
+   involved at all: the compositor's own XKB keymap text is compiled by the runtime's static keymap
+   parser (`runtime/wayland_xkb.c`), so a Wayland GUI program opens no host library. Input reaches
+   programs as window messages, raw input
+   (`WM_INPUT`) and DirectInput 8; relative mouse motion is the device's own (XInput 2 raw motion),
+   so mouse look works when a game recenters the pointer every frame.
+4. Programs that use OpenGL are the exception: the GPU driver exists only as a shared library,
+   so they are linked against the system libc and `dlopen` `libGL`, `libX11` and
+   `libpulse-simple` at run time. Everything else is still relinked in at build time;
+   `--static` forces a static link (then OpenGL fails cleanly). Sound (winmm `waveOut` and Core
+   Audio/WASAPI) goes through that `libpulse-simple` and so exists only in a dynamically linked
+   program; a static one sees no audio device.
+5. Vulkan is the same kind of exception. The runtime's `vulkan-1.dll` hands every Vulkan command
+   to the host's `libvulkan.so.1` through generated thunks (`tools/gen_vk_thunks.py` from the Khronos
+   registry). For a 64-bit program Vulkan structures have the same layout on both sides and a thunk
+   only converts ms_abi → SysV. A 32-bit program is different: Win32 x86 aligns 64-bit members
+   (`VkDeviceSize`, non-dispatchable handles) to 8 and the host's i386 libvulkan to 4, and Win32
+   calls are stdcall. The generator computes both layouts from the registry and emits, for each command, either a
+   stdcall → cdecl pass-through (the structures it takes are the same) or a thunk that converts the structures
+   (`runtime/vulkan_conv32.c` interprets generated descriptors: `pNext` chains, nested arrays, results copied
+   back; a structure whose layout is the same is not copied), the program's allocation and debug callbacks
+   are wrapped (`runtime/vulkan_x86.c`).
+   `VK_KHR_win32_surface` is offered to the program and backed by the host's xcb surface: the
+   HWND gets an X child window over its client area that follows moves, resizes and show/hide.
+   So Direct3D 9/10/11 programs run with DXVK's unmodified `d3d11.dll` / `dxgi.dll` (etc.) next
+   to the exe: they are bundled like any DLL, and DXVK renders on the host GPU. This is the X11
+   path: on a Wayland session there is no child window to present into, so a Vulkan or D3D program
+   fails cleanly there (run it with `ANYWIN_BACKEND=x11` under XWayland instead).
 
 Details (the 32-bit Vulkan conversion, display modes, Steam, HTTPS, profiling) are in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Common questions (Wine, Proton, static linking,

@@ -61,6 +61,11 @@ static uint16_t want_machine; /* 0x8664 or 0x14c, from the exe */
  * library the runtime dlopens, e.g. opengl32 -> libGL), 0 static, 1 dynamic */
 static int link_dynamic = -1;
 static int needs_dynamic;
+/* A module imported opengl32 or vulkan-1: those present through the host GPU driver, which needs an
+ * X drawable (GLX, or the child window the Vulkan path makes) -- on Wayland there is neither, so the
+ * runtime should pick X11 first for such a program even when a compositor answers.  Emitted into the
+ * program as __aw_gpu_needs_x11. */
+static int needs_gpu_x11;
 static int saw_steam; /* the program embeds steam_api64/steam_api (--steam) */
 static const char *needs_dynamic_why;
 static int opt_steam;
@@ -790,11 +795,13 @@ static int want_dll(int from, const char *dll, int why)
      * vulkan-1 -> libvulkan; see the dynamic exceptions in AGENTS.md) */
     static const char *dyn_ns[] = {"opengl32", "vulkan_1", NULL};
     const char *ns = aw_normalize_module(dll);
-    for (int k = 0; dyn_ns[k]; k++)
+    for (int k = 0; dyn_ns[k]; k++) {
         if (!strcmp(ns, dyn_ns[k]) && !needs_dynamic) {
             needs_dynamic = 1;
             needs_dynamic_why = strdup(dll);
         }
+        if (!strcmp(ns, dyn_ns[k])) needs_gpu_x11 = 1;
+    }
     note_steam(dll);
     char *path;
     int i = lookup_dep(from, dll, &path);
@@ -1822,6 +1829,7 @@ static void emit_module(FILE *o, int K, const char *bin)
         hdr_end = first;
     mod_sec_name(nm, sizeof nm, K, -1);
     fprintf(o, "\t.section %s,\"a\",@progbits\n", nm);
+    fprintf(o, "\tawroot%dh:\n", K);
     emit_range(o, bin, m, 0, hdr_end);
     if (first > hdr_end)
         fprintf(o, "\t.zero %u\n", first - hdr_end);
@@ -1846,6 +1854,7 @@ static void emit_module(FILE *o, int K, const char *bin)
         const char *flags = x ? (w ? "awx" : "ax") : (w ? "aw" : "a");
         mod_sec_name(nm, sizeof nm, K, i);
         fprintf(o, "\t.section %s,\"%s\",@%s\n", nm, flags, has_data ? "progbits" : "nobits");
+        fprintf(o, "\tawroot%d_%d:\n", K, i);
         if (has_data)
             emit_range(o, bin, m, start, end);
         else
@@ -1893,6 +1902,22 @@ static void emit_table(FILE *o)
 }
 
 /* weak fallbacks for every system symbol the modules import, de-duplicated */
+/* Roots for --gc-sections.  A program's sections are reached only through addresses the runtime
+ * computes at run time (the module table holds raw base addresses), so the linker sees no reference
+ * into them and would discard every one.  Each section carries an awroot label and this kept table
+ * points at all of them, which is what holds the images in place; nothing else is rooted, so the
+ * runtime's unreached, unexported code -- the Wayland protocol interfaces the backend never binds,
+ * for one -- is dropped here, at relink time. */
+static void emit_gc_roots(FILE *o)
+{
+    fprintf(o, "\t.section .rodata\n\t.p2align 3\n");
+    for (int i = 0; i < nmods; i++) {
+        fprintf(o, "\t%s awroot%dh\n", pe32 ? ".long" : ".quad", i);
+        for (int k = 0; k < mods[i].nsects; k++)
+            fprintf(o, "\t%s awroot%d_%d\n", pe32 ? ".long" : ".quad", i, k);
+    }
+}
+
 /* --count-calls: thunk i = "incq counter i; jmp runtime function". Counters sit on their own
  * cache lines and are not atomic (approximate under contention, never a lock). The runtime
  * (aw_callcount_dump) writes them out at exit. */
@@ -2374,7 +2399,11 @@ int main(int argc, char **argv)
     fprintf(o, "\t.section .rodata\n\t.globl __aw_image_entry\n__aw_image_entry:\n\t%s 0x%llx\n",
             pe32 ? ".long" : ".quad", (unsigned long long)(mods[0].base + mods[0].entry_rva));
     fprintf(o, "\t.globl __aw_image_subsystem\n__aw_image_subsystem:\n\t.long %d\n", mods[0].subsystem);
+    /* GPU programs keep their X11 path even on a Wayland desktop (see needs_gpu_x11) */
+    if (needs_gpu_x11)
+        fprintf(o, "\t.section .rodata\n\t.globl __aw_gpu_needs_x11\n__aw_gpu_needs_x11:\n\t.long 1\n");
     emit_table(o);
+    emit_gc_roots(o);
     emit_call_counters(o);
     emit_stubs(o);
     fprintf(o, "\t.section .note.GNU-stack,\"\",@progbits\n");
@@ -2409,6 +2438,7 @@ int main(int argc, char **argv)
     ld[n++] = ttext;
     for (int i = 0; i < nsectopts; i++)
         ld[n++] = sectopts[i];
+    ld[n++] = "-Wl,--gc-sections";
     ld[n++] = "-Wl,--no-warn-rwx-segments";
     ld[n++] = "-Wl,-z,noexecstack";
     ld[n++] = "-lm";

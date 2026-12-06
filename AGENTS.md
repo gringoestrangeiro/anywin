@@ -25,6 +25,16 @@ See `README.md` for an overview and `docs/ARCHITECTURE.md` for the architecture;
    close to static as possible: the smallest set of host libraries, loaded the fewest ways, with
    nothing else pulled in.
 
+The runtime is compiled with `-ffunction-sections -fdata-sections` and the relinker links every
+program with `--gc-sections` (the generated assembly roots each PE image section with an `awroot`
+label, since the runtime reaches the images only through computed addresses). Code the program never
+reaches is therefore dropped at relink time, per program: the Wayland protocol interfaces the
+backend never binds (`runtime/wayland_proto.c` is generated complete; the unused part is dead weight
+unless the GC drops it) and the other unreached, unexported code. The `aw_exports` GetProcAddress
+table roots every exported function and the init chains keep the display backends reachable, so the
+exported Win32 handlers all stay; what the GC removes is the code that is neither exported nor
+reached (about 12 kB per ELF today).
+
 Correctness comes first within each goal. A faster program that runs wrongly is not a win.
 
 ## Rules for the code
@@ -59,7 +69,11 @@ alternative was tried and is unsuitable for performance.
 | Vulkan programs, incl. Direct3D through DXVK's DLLs (any module that refers to `vulkan-1.dll`), x86-64 and x86 (PE32, i386 ELF) | libc (glibc), `libvulkan.so.1` and `libxcb.so.1` via `dlopen` at run time (the 32-bit builds of the same libraries for an x86 program); the host loader then loads the host's Vulkan drivers | The GPU driver exists only as a host shared library (a Vulkan ICD behind the host loader). The static alternative was tried: a `--static` relink has no Vulkan at all, on x86-64 and on x86 (`VK_ERROR_INITIALIZATION_FAILED`, D3D11 device creation fails, 0 frames; checked by `tests/vulkan_1.sh`). Measured cost of the dynamic part on x86-64 (glibc, ld.so, libm, libvulkan, libxcb + libXau/libXdmcp): 3.4 MB RSS, 0.8 MB PSS; `tests/bench_d3d11.py` shows the whole program still below Wine on memory, CPU, size and startup. The x86 path adds nothing to the exception: the same libraries, 32-bit, and a structure conversion in the runtime (Win32 x86 aligns 64-bit members to 8, the host's i386 libvulkan to 4; `runtime/vulkan_conv32.c`). Measured once on x86 (DXVK 3.2 D3D11 probe, GeForce GTX 1650, real display, 3 s after the first frame): 127 MB RSS / 127 MB PSS, one process, 16.9 MB ELF, against 256 MB RSS / 173 MB PSS for the x86-64 build of the same probe. Not measured on x86: a Wine comparison, the dynamic part alone, other GPUs. The generated x86 thunks and structure descriptors add about 200 kB to every x86 program (x86-64: 80 kB), also those that never use Vulkan. | Open. See below. |
 | Steam API programs (relinked with `--steam`) | libc (glibc), plus `steamclient.so` and the host libraries it pulls in, via `dlopen` at run time | The Steam client exists only as the host `steamclient.so`. The game keeps its own `steam_api64.dll` (embedded like any DLL); `--steam` links `build/libanywin_steam.o`, the `steamclient64.dll` that DLL loads, which converts each interface call between the MSVC and SysV C++ ABIs (tables generated from every public Steamworks SDK by `tools/steam/gen_steam_abi.py`) and forwards it to the client, so authentication and every ownership, identity and language answer are the client's. Calling `dlopen` from the static-libc runtime would load a second libc (and the client's own host C++ runtime) into the process, which this project rejects; a `--static` build tells the game that Steam is not running. Without `--steam` nothing of the bridge is linked, the program stays static and Steam is not running for it. | Open. The bridge object adds about 135 kB of code and tables to a `--steam` program and nothing to any other. Measured with the earlier bridge and the same client (GD 2.2 + Geode, 5 runs, AMD Radeon under Xvfb): the real `steamclient.so` adds 27,488 kB RSS / 15,782 kB PSS and the client's init adds 26-35 ms to startup; all Steam client threads are idle at the menu. Not measured: the current bridge with a real client, other GPUs/drivers, and a Wine comparison of the `--steam` path. |
 
-Known work to keep the exception minimal:
+Closed exceptions: the Wayland backend used to `dlopen` `libxkbcommon` for the compositor's keymap;
+it now ships its own XKB compiler (`runtime/wayland_xkb.c`, pinned against libxkbcommon by
+`tests/xkb_static.sh`), so a GUI program on a Wayland session is static like everything else.
+
+Known work to keep the exceptions minimal:
 - Find out whether GL programs can be linked against a static libc without a second libc in the
   process, or whether the host libc is unavoidable.
 - Find out whether the X11 and audio dlopens (`libX11`, `libpulse-simple`) can be replaced by the
@@ -82,6 +96,10 @@ Known work to keep the exception minimal:
 - Steam: `steamclient.so` is mandatory, Valve ships only a host shared object. The libc dynamic
   link is required to `dlopen` the client (a program that uses OpenGL is dynamic already). A
   static-libc + `dlopen` experiment remains; the client `dlopen` itself has no static alternative.
+- Wayland: closed. `libwayland-client`, the `libffi` it needs and `libxkbcommon` were all removed:
+  the wire protocol client is in the runtime (`runtime/wayland-client.c`, generated from the
+  protocol XMLs at build time by `tools/gen_wayland_proto.py`, the same way the X11 backend talks
+  X11 directly) and the compositor's XKB keymap text is compiled by `runtime/wayland_xkb.c`.
 
 ## Build, test and measure
 
