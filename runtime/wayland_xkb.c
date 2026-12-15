@@ -276,7 +276,11 @@ static uint32_t keysym_from_name(const char *s, size_t n) {
             buf[n - k] = 0;
             char *end;
             unsigned long v = strtoul(buf, &end, 16);
-            if (*end == 0) return (uint32_t)(0x01000000u + v);
+            if (*end == 0) {
+                /* libxkbcommon: a printable Latin-1 code point is its own keysym, the rest is offset */
+                if (s[0] == 'U' && ((v >= 0x20 && v <= 0x7e) || (v >= 0xa0 && v <= 0xff))) return (uint32_t)v;
+                return (uint32_t)(0x01000000u + v);
+            }
         }
     }
     if (n > 2 && s[0] == '0' && s[1] == 'x') {
