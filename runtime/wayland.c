@@ -291,7 +291,16 @@ static int q_evict_pair_at(int victim) {
     for (int i = 0; i < qcount; i++) {
         int idx = (qhead + i) % QCAP;
         if (idx == victim) continue;
-        if (!q_is_pair_of(&qev[idx], &qev[victim]) && !q_is_pair_of(&qev[victim], &qev[idx])) continue;
+        /* A pair is a press followed by its release, in queue order.  A release queued before a press of
+         * the same key belongs to an earlier press that was already delivered: evicting it together with
+         * the later press would leave that press without a release, the key stuck down in the program. */
+        if (q_is_pair_of(&qev[idx], &qev[victim])) {
+            if (i > vpos) continue; /* idx is the press, so it must come before the victim (the release) */
+        } else if (q_is_pair_of(&qev[victim], &qev[idx])) {
+            if (i < vpos) continue; /* victim is the press, so the release idx must come after it */
+        } else {
+            continue;
+        }
         /* Evict the later of the two first, so the earlier index is still valid afterwards. */
         if (i > vpos) {
             q_evict(idx);
@@ -2516,6 +2525,9 @@ void wlplat_clipboard_set(const char *utf8) {
 char *wlplat_clipboard_get(void) {
     W_GUARD();
     if (!wlplat_init() || !W.data_device) return NULL;
+    /* Dispatch first: a selection change the compositor already sent (ours cancelled, another client's
+     * offer) is still unread in the socket, and the state read below must reflect it. */
+    drain();
     char *own = clip_own_text();
     if (own) return strdup(own);
     /* The type must be one this offer advertised; it is chosen per offer, so a replacement selection
