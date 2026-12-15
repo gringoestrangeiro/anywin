@@ -35,7 +35,7 @@ static double dabs(double x) { return x < 0 ? -x : x; }
 static int iround(double x) { return (int)dfloor(x + 0.5); }
 
 /* ---------------- faces (parsed TrueType files, cached forever) ---------------- */
-typedef struct face {
+typedef struct aw_ft_face {
     char *path;
     uint8_t *d;
     size_t len;
@@ -43,6 +43,9 @@ typedef struct face {
     int upem, nglyphs, nhm, loca_long, avg_w, max_adv, win_asc, win_desc, fixed;
     size_t loca, glyf, hmtx, cmap_sub;
     int cmap_fmt;
+    int line_gap, cap_height, x_height;
+    int underline_pos, underline_thick, strike_pos, strike_thick;
+    int rise, run;
 } face;
 
 static face *faces[MAX_FACES];
@@ -92,15 +95,37 @@ static int parse_face(face *f) {
     f->loca = loca;
     f->glyf = glyf;
     f->hmtx = hmtx;
+    f->line_gap = rds16(f, hhea + 8);
+    f->cap_height = f->x_height = 0;
     if (os2 && os2 + 78 <= f->len) {
         f->avg_w = rds16(f, os2 + 2);
         f->win_asc = rds16(f, os2 + 74);
         f->win_desc = rds16(f, os2 + 76);
+        f->strike_thick = (int)rd16(f, os2 + 26);
+        f->strike_pos = rds16(f, os2 + 28);
+        if (rd16(f, os2) >= 2 && os2 + 90 <= f->len) {
+            f->x_height = rds16(f, os2 + 86);
+            f->cap_height = rds16(f, os2 + 88);
+        }
     }
     if (f->win_asc + f->win_desc <= 0) {
         f->win_asc = rds16(f, hhea + 4);
         f->win_desc = -rds16(f, hhea + 6);
     }
+    if (!f->cap_height)
+        f->cap_height = f->win_asc * 7 / 10;
+    if (!f->x_height)
+        f->x_height = f->win_asc * 5 / 10;
+    if (!f->strike_pos) {
+        f->strike_pos = f->win_asc / 3;
+        f->strike_thick = f->upem / 20 ? f->upem / 20 : 1;
+    }
+    if (!f->strike_thick)
+        f->strike_thick = f->upem / 20 ? f->upem / 20 : 1;
+    f->underline_pos = post && post + 12 <= f->len ? rds16(f, post + 8) : -f->upem / 10;
+    f->underline_thick = post && post + 12 <= f->len ? (int)rd16(f, post + 10) : (f->upem / 20 ? f->upem / 20 : 1);
+    if (f->underline_thick <= 0)
+        f->underline_thick = f->upem / 20 ? f->upem / 20 : 1;
     f->fixed = post ? rd32(f, post + 12) != 0 : 0;
 
     /* cmap: format 12 beats format 4; Unicode platform / encoding preferred */
@@ -1006,4 +1031,165 @@ void aw_font_unregister_file(const char *path) {
         idx[w++] = idx[i];
     }
     nidx = w;
+}
+
+/* ---------------- raw face access (DirectWrite backend, runtime/dwrite.c) ---------------- */
+aw_ft_face *aw_ft_open(const char *unix_path) { return (aw_ft_face *)face_load(unix_path); }
+
+aw_ft_face *aw_ft_open_memory(const void *data, size_t len) {
+    if (!data || !len) return NULL;
+    face *f = calloc(1, sizeof *f);
+    if (!f) return NULL;
+    f->path = NULL;
+    f->d = malloc(len);
+    if (!f->d) { free(f); return NULL; }
+    memcpy(f->d, data, len);
+    f->len = len;
+    if (parse_face(f)) f->ok = 1;
+    return (aw_ft_face *)f;
+}
+
+void aw_ft_close(aw_ft_face *fp) {
+    face *f = (face *)fp;
+    if (!f || f->path) return; /* installed faces are the shared cache */
+    free(f->d);
+    free(f);
+}
+
+int aw_ft_info_get(aw_ft_face *fp, aw_ft_info *o) {
+    face *f = (face *)fp;
+    if (!f || !o || !f->ok) return 0;
+    o->upem = f->upem;
+    o->ascent = f->win_asc;
+    o->descent = f->win_desc;
+    o->line_gap = f->line_gap;
+    o->cap_height = f->cap_height;
+    o->x_height = f->x_height;
+    o->underline_pos = f->underline_pos;
+    o->underline_thickness = f->underline_thick;
+    o->strike_pos = f->strike_pos;
+    o->strike_thickness = f->strike_thick;
+    o->nglyphs = f->nglyphs;
+    return 1;
+}
+
+uint32_t aw_ft_gid(aw_ft_face *fp, uint32_t cp) {
+    face *f = (face *)fp;
+    if (!f || !f->ok) return 0;
+    uint32_t g = cmap_lookup(f, cp);
+    return g < (uint32_t)f->nglyphs ? g : 0;
+}
+
+uint32_t aw_ft_advance_units(aw_ft_face *fp, uint32_t gid) {
+    face *f = (face *)fp;
+    return f && f->ok ? hmtx_advance(f, gid) : 0;
+}
+
+int aw_ft_lsb_units(aw_ft_face *fp, uint32_t gid) {
+    face *f = (face *)fp;
+    if (!f || !f->ok || f->nhm <= 0) return 0;
+    if (gid < (uint32_t)f->nhm) return rds16(f, f->hmtx + 4 * (size_t)gid + 2);
+    return rds16(f, f->hmtx + 4 * (size_t)f->nhm + 2 * (size_t)(gid - (uint32_t)f->nhm));
+}
+
+int aw_ft_bbox_units(aw_ft_face *fp, uint32_t gid, int box[4]) {
+    face *f = (face *)fp;
+    box[0] = box[1] = box[2] = box[3] = 0;
+    if (!f || !f->ok) return 0;
+    size_t s, e;
+    glyph_span(f, gid, &s, &e);
+    if (!s || e <= s || e - s < 10) return 0;
+    box[0] = rds16(f, s + 2);
+    box[1] = rds16(f, s + 4);
+    box[2] = rds16(f, s + 6);
+    box[3] = rds16(f, s + 8);
+    return 1;
+}
+
+int aw_ft_table(aw_ft_face *fp, uint32_t tag, const uint8_t **data, uint32_t *size) {
+    face *f = (face *)fp;
+    if (!f || !data || !size) return 0;
+    unsigned nt = rd16(f, 4);
+    for (unsigned i = 0; i < nt && i < 256; i++) {
+        size_t r = 12 + 16 * (size_t)i;
+        if (r + 16 > f->len) break;
+        if (rd32(f, r) != tag) continue;
+        uint32_t off = rd32(f, r + 8), len = rd32(f, r + 12);
+        if (off > f->len || len > f->len - off) return 0;
+        *data = f->d + off;
+        *size = len;
+        return 1;
+    }
+    return 0;
+}
+
+int aw_ft_glyph_path(aw_ft_face *fp, uint32_t gid, const aw_ft_path_sink *sink) {
+    face *f = (face *)fp;
+    if (!f || !f->ok || !sink) return 0;
+    outline o = {0};
+    static const double ident[6] = {1, 0, 0, 1, 0, 0};
+    load_glyph_units(f, gid, ident, &o, 0);
+    int start = 0;
+    for (int c = 0; c < o.ne; c++) {
+        int end = o.ends[c];
+        int n = end - start + 1;
+        if (n <= 0) {
+            start = end + 1;
+            continue;
+        }
+        const opt *pt = o.p + start;
+        int k = -1;
+        for (int i = 0; i < n; i++)
+            if (pt[i].on) {
+                k = i;
+                break;
+            }
+        if (k < 0) {
+            /* all points off-curve: start at the midpoint of the last and first control points */
+            double sx = (pt[n - 1].x + pt[0].x) / 2, sy = (pt[n - 1].y + pt[0].y) / 2;
+            sink->begin(sink->ctx, sx, sy);
+            for (int i = 0; i < n; i++) {
+                int j = (i + 1) % n;
+                double ex = (i == n - 1) ? sx : (pt[i].x + pt[j].x) / 2;
+                double ey = (i == n - 1) ? sy : (pt[i].y + pt[j].y) / 2;
+                sink->quad(sink->ctx, pt[i].x, pt[i].y, ex, ey);
+            }
+        } else {
+            double sx = pt[k].x, sy = pt[k].y, cx = sx, cy = sy;
+            sink->begin(sink->ctx, sx, sy);
+            int remaining = n - 1, i = (k + 1) % n;
+            while (remaining > 0) {
+                if (pt[i].on) {
+                    sink->line(sink->ctx, pt[i].x, pt[i].y);
+                    cx = pt[i].x;
+                    cy = pt[i].y;
+                    i = (i + 1) % n;
+                    remaining--;
+                } else {
+                    int j = (i + 1) % n;
+                    if (pt[j].on) {
+                        sink->quad(sink->ctx, pt[i].x, pt[i].y, pt[j].x, pt[j].y);
+                        cx = pt[j].x;
+                        cy = pt[j].y;
+                        i = (j + 1) % n;
+                        remaining -= 2;
+                    } else {
+                        double mx = (pt[i].x + pt[j].x) / 2, my = (pt[i].y + pt[j].y) / 2;
+                        sink->quad(sink->ctx, pt[i].x, pt[i].y, mx, my);
+                        cx = mx;
+                        cy = my;
+                        i = j;
+                        remaining--;
+                    }
+                }
+            }
+            (void)cx;
+            (void)cy;
+        }
+        sink->end(sink->ctx);
+        start = end + 1;
+    }
+    free(o.p);
+    free(o.ends);
+    return 1;
 }

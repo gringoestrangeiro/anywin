@@ -1420,7 +1420,11 @@ typedef struct aw_win {
     int cur_dpi;
     void *sb;              /* scroll bar state (user32_scroll.c); NULL until first use */
     HRGN wnd_rgn;          /* SetWindowRgn region, owned by the window (user32_wndrgn.c) */
+    int configure_x, configure_y, configure_cx, configure_cy; /* queued external configure rect */
+    WINDOWPOS configure_pos; /* WM_WINDOWPOSCHANGED payload of that configure */
+    int configure_pending;   /* the queued configure message has not been dispatched yet */
 } aw_win;
+int aw_apply_pending_configure(aw_win *w); /* user32_geom.c: 1 when the queued message is delivered */
 void aw_wndrgn_free(aw_win *w); /* user32_wndrgn.c: aw_win_free */
 /* user32_geom.c: WM_GETMINMAXINFO (Wine's WINPOS_GetMinMaxInfo) and the size clamp it implies */
 void aw_get_minmax(aw_win *w, MINMAXINFO *mm);
@@ -1561,7 +1565,6 @@ int aw_hooks_ll_key_injected(const aw_plat_event *ev, ULONG_PTR extra);  /* Send
 int aw_hooks_ll_mouse_injected(const aw_plat_event *ev, ULONG_PTR extra);
 int aw_hooks_ll_key(const aw_plat_event *ev);
 int aw_hooks_ll_mouse(const aw_plat_event *ev);
-void aw_invalidate_children_in(aw_win *w, const aw_region *area);
 LRESULT aw_call_conv(WNDPROC fn, HWND h, UINT msg, WPARAM wp, LPARAM lp, int src_uni, int dst_uni);
 /* CreateWindowEx with W arguments and an explicit window charset (dialog controls follow their dialog) */
 HWND aw_create_window_cs(DWORD ex, LPCWSTR cls, LPCWSTR name, DWORD style, int x, int y, int cx, int cy, HWND parent,
@@ -1597,7 +1600,7 @@ void aw_dinput_feed(const aw_plat_event *ev, int dx, int dy); /* dinput8.c: devi
 extern int aw_cursor_force_hidden;                 /* dinput8.c: an exclusive mouse hides the pointer */
 int aw_clip_cursor_rect(RECT *r);               /* stk_user.c: the ClipCursor rectangle, 0 when none */
 void aw_focus_idle(void);   /* applies an X focus loss once its delay has passed */
-int aw_focus_idle_ms(void); /* ms until that, -1 with none pending */
+int aw_focus_idle_ms(aw_queue *q); /* ms until q's pending focus loss is due, -1 with none pending or not q's */
 void aw_apply_cursor(aw_win *w);
 void aw_key_set(int vk, int down, int toggled);
 extern uint8_t aw_key_state[256]; /* key state of the message being processed (see user32_input.c) */

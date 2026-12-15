@@ -1,0 +1,11 @@
+// menu of the window class in tests/user32_menubar_probe.c
+#include <windows.h>
+
+CLASSMENU MENU
+BEGIN
+    POPUP "&First"
+    BEGIN
+        MENUITEM "&One", 1
+    END
+    MENUITEM "&Two", 2
+END

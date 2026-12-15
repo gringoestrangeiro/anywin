@@ -42,5 +42,16 @@ aw_menu *aw_menu_get(HMENU h);             /* NULL when h is not a live menu */
 
 /* menu_popup.c */
 void aw_menus_register(void);              /* class "#32768" (strong definition overrides user32_nc.c's weak stub) */
+WCHAR aw_menu_mnemonic(const WCHAR *text); /* the character after the first single '&', lower-cased, or 0 */
+int aw_popup_item_rect(HMENU menu, UINT item, RECT *screen); /* an item of a popup that is on screen */
+
+/* menu_bar.c: the menu bar of a window; points and rectangles in screen coordinates */
+int aw_bar_item_at(HWND hwnd, HMENU menu, int x, int y);     /* item index or -1 */
+int aw_bar_item_rect(HWND hwnd, HMENU menu, int item, RECT *screen);
+void aw_bar_set_selected(HWND hwnd, int item);               /* the tracked item; -1: none. Repaints. */
+
+/* user32_nc.c */
+void aw_menubar_redraw(HWND hwnd);         /* repaints the non-client area of a window with a menu bar */
+void aw_menu_forget(HMENU menu);           /* a menu is destroyed: no window keeps it */
 
 #endif

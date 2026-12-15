@@ -148,6 +148,7 @@ struct gdi_obj {
     int stock;    /* stock id + 1 (0 = not a stock object; stock objects are never freed) */
     int selcount; /* DCs that currently select this object */
     int doomed;   /* DeleteObject while selected: freed when the last selection is dropped */
+    int mono;     /* bitmap created 1 bit deep (stored as 0 / 0xFFFFFF pixels) */
     void *ext;    /* owned, freed with the object: fonts aw_logfontw, DIB section bitmaps gdi_dibinfo */
     union {
         struct {
@@ -155,9 +156,12 @@ struct gdi_obj {
             COLORREF color;
         } pen;
         struct {
-            int style;    /* BS_SOLID, BS_NULL or BS_HATCHED */
+            int style;    /* BS_SOLID, BS_NULL, BS_HATCHED, BS_PATTERN or BS_DIBPATTERN */
             COLORREF color;
             int hatch;    /* BS_HATCHED: HS_* */
+            aw_surface *pat;  /* pattern brushes: the brush's own copy of the pixels */
+            int mono;         /* pattern from a 1 bit bitmap: painted in the DC's text / background colours */
+            ULONG_PTR source; /* pattern brushes: lbHatch as given (GetObject) */
         } brush;
         aw_font *font;
         aw_surface *bmp;
@@ -177,7 +181,11 @@ struct gdi_dc {
     aw_surface *surf;        /* drawing target: the window surface or the selected bitmap */
     HGDIOBJ def_bmp;         /* memory DC: the 1x1 bitmap created with it (freed with it) */
     aw_region vis;           /* visible region, device coordinates, fixed at creation */
-    aw_region clip;          /* clip region, device coordinates, always a subset of vis */
+    aw_region clip;          /* effective clip, surface coordinates: vis intersected with app */
+    aw_region app;           /* the application's clip region, relative to the DC origin */
+    int has_app;             /* an application clip region is selected (GetClipRgn) */
+    int org_x, org_y;        /* DC origin on the surface (the window's corner; 0 for memory DCs) */
+    int brush_x, brush_y;    /* SetBrushOrgEx, relative to the DC origin */
     RECT cb;                 /* bounding box of clip (fast reject while drawing) */
     int vx, vy, wx, wy;      /* device = logical - window origin + viewport origin (MM_TEXT) */
     int map_mode;
@@ -190,6 +198,8 @@ struct gdi_dc {
     int is_display;          /* CreateDCW("DISPLAY"): GetDeviceCaps describes the screen, not the bitmap */
     int stretch_mode;        /* SetStretchBltMode: BLACKONWHITE (default) .. HALFTONE */
     struct gdi_path *path;   /* BeginPath..EndPath recording, or the closed path; NULL = none */
+    struct gdi_saved *saved; /* SaveDC stack, newest first */
+    int nsaved;
 };
 
 /* ---- gdi.c: handle table and DC services ------------------------------------ */
@@ -198,7 +208,10 @@ gdi_dc *gdi_get_dc(HDC h);                /* live DC (window or memory); else NU
 HGDIOBJ gdi_stock(int id);                /* GetStockObject; created on first use */
 void gdi_map(const gdi_dc *d, int lx, int ly, int *dx, int *dy); /* logical -> device point */
 void gdi_map_rect(const gdi_dc *d, const RECT *lr, RECT *dr);     /* logical -> device corners (no normalize) */
-void gdi_clip_update(gdi_dc *d);          /* refresh cb after clip changes */
+void gdi_clip_update(gdi_dc *d);          /* recompute clip and cb after vis / app changes */
+/* combine the application clip with g (relative to the DC origin) by RGN_*; g NULL with RGN_COPY
+ * removes it.  Returns the type of the effective clip */
+int gdi_clip_select(gdi_dc *d, const aw_region *g, int mode);
 void gdi_mark(gdi_dc *d, const RECT *dev); /* mark device rect dirty on the DC's surface */
 int gdi_rgn_equal(const aw_region *a, const aw_region *b);   /* region.c */
 COLORREF gdi_pen_color(const gdi_dc *d, const gdi_obj *pen); /* stock DC_PEN resolved from the DC */
@@ -206,19 +219,33 @@ int gdi_brush_color(const gdi_dc *d, HGDIOBJ h, COLORREF *out); /* 1 solid, 0 nu
 aw_font *gdi_default_font(void);          /* DEFAULT_GUI_FONT, used when a DC has none */
 void gdi_unmap(const gdi_dc *d, int dx, int dy, int *lx, int *ly); /* device -> logical point */
 
-/* ---- brushes: solid colours and 8x8 hatch patterns (gdi.c) -------------------- */
+/* ---- brushes: solid colours, 8x8 hatches and bitmap patterns (gdi.c) ---------- */
 typedef struct gdi_brush {
-    int hatched;          /* 0: every pixel is fg; 1: the 8x8 pattern in bits */
-    uint32_t fg, bg;      /* surface pixels: brush colour; hatch background (the DC's bk colour) */
+    int patterned;        /* 0: every pixel is fg; 1: a hatch (bits) or a bitmap pattern (pat) */
+    uint32_t fg, bg;      /* surface pixels: brush colour and hatch background (the DC's bk colour);
+                             monochrome pattern: the DC's text and background colours */
     int opaque;           /* hatched: background pixels are painted (OPAQUE background mode) */
-    const uint8_t *bits;  /* hatched: 8 rows, bit 7 = leftmost pixel; aligned to the device origin */
+    const uint8_t *bits;  /* hatched: 8 rows, bit 7 = leftmost pixel */
+    const aw_surface *pat;
+    int mono;
+    int ox, oy;           /* surface position of the pattern origin (DC origin + brush origin) */
 } gdi_brush;
 int gdi_brush_get(const gdi_dc *d, HGDIOBJ h, gdi_brush *b); /* 1 paints, 0 null brush, -1 invalid */
 
 /* brush pixel at device (x, y); 0 when a transparent hatch background leaves the pixel alone */
 static inline int gdi_brush_at(const gdi_brush *b, int x, int y, uint32_t *px)
 {
-    if (!b->hatched || (b->bits[y & 7] & (0x80u >> (x & 7)))) {
+    if (b->pat) {
+        int i = (x - b->ox) % b->pat->w, j = (y - b->oy) % b->pat->h;
+        if (i < 0)
+            i += b->pat->w;
+        if (j < 0)
+            j += b->pat->h;
+        uint32_t v = surface_row(b->pat, j)[i] & 0x00FFFFFFu;
+        *px = b->mono ? (v ? b->bg : b->fg) : v;
+        return 1;
+    }
+    if (!b->patterned || (b->bits[(y - b->oy) & 7] & (0x80u >> ((x - b->ox) & 7)))) {
         *px = b->fg;
         return 1;
     }
@@ -308,6 +335,7 @@ void gdi_path_lineto(gdi_dc *d, int x, int y); /* LineTo (logical), from the cur
 void gdi_path_poly(gdi_dc *d, const POINT *pts, int n, int closed); /* Polyline / Polygon */
 void gdi_path_rect(gdi_dc *d, int l, int t, int r, int b);
 void gdi_path_ellipse(gdi_dc *d, int l, int t, int r, int b);
+void gdi_path_roundrect(gdi_dc *d, int l, int t, int r, int b, int ew, int eh);
 void gdi_path_free(gdi_dc *d);
 
 /* ---- public GDI entry points the GDI files call each other through ------------- */

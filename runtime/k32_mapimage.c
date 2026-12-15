@@ -173,9 +173,8 @@ static void *reserve(size_t len, void *want, uint64_t pref)
     return (void *)a;
 }
 
-/* MapViewOfFile(Ex) of a SEC_IMAGE mapping: the view's address (its length in *len), or NULL with
- * the Win32 error set */
-void *aw_image_view(int fd, void *want, size_t *len)
+/* the image laid out in memory; as_data: it is only read, so it goes anywhere and is not relocated */
+static void *image_map(int fd, void *want, size_t *len, int as_data)
 {
     uint8_t buf[4096];
     size_t got;
@@ -184,7 +183,7 @@ void *aw_image_view(int fd, void *want, size_t *len)
         return fail(ERR_BAD_EXE_FORMAT), NULL;
     size_t pg = (size_t)sysconf(_SC_PAGESIZE);
     size_t size = ((size_t)h.image_size + pg - 1) & ~(pg - 1);
-    uint8_t *img = reserve(size, want, h.pref_base);
+    uint8_t *img = reserve(size, want, as_data ? 0 : h.pref_base);
     if (img == MAP_FAILED)
         return NULL;
     if (mprotect(img, size, PROT_READ | PROT_WRITE) != 0) {
@@ -207,7 +206,7 @@ void *aw_image_view(int fd, void *want, size_t *len)
             goto bad;
     }
     uint64_t base = (uintptr_t)img;
-    if (base != h.pref_base) {
+    if (!as_data && base != h.pref_base) {
         if (h.reloc_rva && h.reloc_size) {
             if (!apply_relocs(img, &h, base - h.pref_base))
                 goto bad;
@@ -245,3 +244,10 @@ bad:
     munmap(img, size);
     return fail(ERR_BAD_EXE_FORMAT), NULL;
 }
+
+/* MapViewOfFile(Ex) of a SEC_IMAGE mapping: the view's address (its length in *len), or NULL with
+ * the Win32 error set */
+void *aw_image_view(int fd, void *want, size_t *len) { return image_map(fd, want, len, 0); }
+
+/* LoadLibrary of a file that is only read (modules.c) */
+void *aw_image_data_view(int fd, size_t *len) { return image_map(fd, NULL, len, 1); }

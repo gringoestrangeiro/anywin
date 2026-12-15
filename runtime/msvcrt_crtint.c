@@ -245,8 +245,34 @@ APIDATA(msvcrt, double, _HUGE) = HUGE_VAL;
 
 /* ---- files and directories -------------------------------------------------------------------- */
 
+/* msvcrt's _utime: 32-bit times in the x86 DLL, 64-bit ones in the x64 DLL */
+static int set_file_times(const char *path, const int64_t t[2]);
+
+#if AW_X86
+struct crt_utimbuf32 {
+    int32_t actime, modtime;
+};
+API(msvcrt, int, _utime, (const char *path, struct crt_utimbuf32 *t))
+{
+    int64_t v[2] = {t ? t->actime : 0, t ? t->modtime : 0};
+    return set_file_times(path, t ? v : NULL);
+}
+#else
+API(msvcrt, int, _utime, (const char *path, struct crt_utimbuf64 *t))
+{
+    int64_t v[2] = {t ? (int64_t)t->actime : 0, t ? (int64_t)t->modtime : 0};
+    return set_file_times(path, t ? v : NULL);
+}
+#endif
+
 /* _utime64(path, times): t NULL sets the current time. Times go through the host's utimensat. */
 API(msvcrt, int, _utime64, (const char *path, struct crt_utimbuf64 *t))
+{
+    int64_t v[2] = {t ? (int64_t)t->actime : 0, t ? (int64_t)t->modtime : 0};
+    return set_file_times(path, t ? v : NULL);
+}
+
+static int set_file_times(const char *path, const int64_t t[2])
 {
     if (!path) {
         errno = EINVAL;
@@ -259,9 +285,9 @@ API(msvcrt, int, _utime64, (const char *path, struct crt_utimbuf64 *t))
     }
     struct timespec ts[2];
     if (t) {
-        ts[0].tv_sec = (time_t)t->actime;
+        ts[0].tv_sec = (time_t)t[0];
         ts[0].tv_nsec = 0;
-        ts[1].tv_sec = (time_t)t->modtime;
+        ts[1].tv_sec = (time_t)t[1];
         ts[1].tv_nsec = 0;
     } else {
         ts[0].tv_sec = ts[1].tv_sec = 0;

@@ -142,10 +142,10 @@ void gdi_stretch_dev(gdi_dc *d, int x, int y, int w, int h, const aw_surface *sr
         }
     }
     int and_mix = mode == MODE_BLACKONWHITE;
-    gdi_brush pb = {0, 0, 0, 0, NULL};
+    gdi_brush pb = {0};
     int use_pat = rop3_uses_pat(rop3);
     if (use_pat && gdi_brush_get(d, d->brush, &pb) != 1)
-        pb = (gdi_brush){0, 0, 0, 0, NULL};
+        pb = (gdi_brush){0};
     int sw_ = src->w, sh_ = src->h;
 
     for (int k = 0; k < d->clip.n; k++) {
@@ -201,7 +201,7 @@ void gdi_stretch_dev(gdi_dc *d, int x, int y, int w, int h, const aw_surface *sr
                     continue;
                 }
                 uint32_t p = pb.fg;
-                if (use_pat && pb.hatched && !gdi_brush_at(&pb, xx, yy, &p))
+                if (use_pat && pb.patterned && !gdi_brush_at(&pb, xx, yy, &p))
                     continue; /* transparent hatch background */
                 row[xx] = gdi_rop3(rop3, p, s, row[xx]);
             }

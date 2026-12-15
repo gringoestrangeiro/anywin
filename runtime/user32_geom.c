@@ -446,6 +446,7 @@ API(user32, BOOL, IsZoomed, (HWND h))
 
 /* ------------------------------------------------------------------ geometry */
 /* Applies a new rect (WINDOWPOS semantics) and the side effects of size/position changes. */
+extern BOOL WINAPI __aw_user32_RedrawWindow(HWND, const RECT *, HRGN, UINT);
 static void apply_geometry_impl(aw_win *w, int x, int y, int cx, int cy, UINT flags, int from_x);
 static void apply_geometry(aw_win *w, int x, int y, int cx, int cy, UINT flags, int from_x)
 {
@@ -531,6 +532,12 @@ static void apply_geometry_impl(aw_win *w, int x, int y, int cx, int cy, UINT fl
             invalidate_siblings(cur, &cur->rect);
         }
     }
+    /* the client area moved inside the window (a menu bar appeared, vanished or changed its rows):
+     * everything in it is repainted (RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN) */
+    if (!cur->parent && cur->client.top != oldclient.top) {
+        cur->nc_invalid = 1;
+        __aw_user32_RedrawWindow(cur->hwnd, NULL, NULL, 0x0001 | 0x0004 | 0x0080);
+    }
     if (sized) {
         int ncw = cur->client.right - cur->client.left, nch = cur->client.bottom - cur->client.top;
         int ocw = oldclient.right - oldclient.left, och = oldclient.bottom - oldclient.top;
@@ -561,26 +568,59 @@ void aw_set_pos(aw_win *w, int x, int y, int cx, int cy, UINT flags)
     apply_geometry(w, x, y, cx, cy, flags, 0);
 }
 
-/* X window moved or resized by the window manager (or the server). */
+/* X window moved or resized by the window manager (or the server). A configure arrives while the
+ * thread pumps X events (inside GetMessage / PeekMessage); calling the window procedure, hooks or
+ * WM_NCCALCSIZE from there re-enters a program that is itself pumping messages. Record the latest
+ * rect and queue one WM_WINDOWPOSCHANGED: the geometry is applied and the window procedure runs
+ * when the message loop dispatches it, as the window manager's move reaches one on Windows. */
 void aw_on_configure(aw_win *w, int x, int y, int cx, int cy)
 {
-    if (w->destroyed || w->parent)
+    if (!w || w->destroyed || w->parent)
         return;
     int oldx = w->rect.left, oldy = w->rect.top;
     int oldw = w->rect.right - w->rect.left, oldh = w->rect.bottom - w->rect.top;
-    if (x == oldx && y == oldy && cx == oldw && cy == oldh)
+    if (!w->configure_pending && x == oldx && y == oldy && cx == oldw && cy == oldh)
         return;
+    w->configure_x = x;
+    w->configure_y = y;
+    w->configure_cx = cx;
+    w->configure_cy = cy;
+    WINDOWPOS *wp = &w->configure_pos;
+    memset(wp, 0, sizeof *wp);
+    wp->hwnd = w->hwnd;
+    wp->x = x;
+    wp->y = y;
+    wp->cx = cx;
+    wp->cy = cy;
+    wp->flags = SWP_NOZORDER | SWP_NOACTIVATE | ((x == oldx && y == oldy) ? SWP_NOMOVE : 0) |
+                ((cx == oldw && cy == oldh) ? SWP_NOSIZE : 0);
+    if (!w->configure_pending) {
+        w->configure_pending = 1;
+        __aw_user32_PostMessageW(w->hwnd, WM_WINDOWPOSCHANGED, 0, (LPARAM)wp);
+    }
+}
+
+int aw_apply_pending_configure(aw_win *w)
+{
+    if (!w || !w->configure_pending)
+        return 1;
+    w->configure_pending = 0;
+    int x = w->configure_x, y = w->configure_y, cx = w->configure_cx, cy = w->configure_cy;
+    int oldx = w->rect.left, oldy = w->rect.top;
+    int oldw = w->rect.right - w->rect.left, oldh = w->rect.bottom - w->rect.top;
+    if (x == oldx && y == oldy && cx == oldw && cy == oldh)
+        return 0;
     /* WH_CBT HCBT_MOVESIZE: a hook may refuse a move or size made with the window manager */
     if (aw_hook_mask & AW_HOOK_BIT(5)) {
         HWND h = w->hwnd;
         RECT nr = {x, y, x + cx, y + cy};
         LRESULT veto = aw_hook_cbt(0 /* HCBT_MOVESIZE */, (WPARAM)h, (LPARAM)&nr);
         if (!(w = from(h)))
-            return;
+            return 0;
         if (veto) {
             if (w->xwin)
                 plat_window_move(w->xwin, oldx, oldy, oldw > 0 ? oldw : 1, oldh > 0 ? oldh : 1);
-            return;
+            return 0;
         }
         x = nr.left, y = nr.top, cx = nr.right - nr.left, cy = nr.bottom - nr.top;
     }
@@ -590,27 +630,30 @@ void aw_on_configure(aw_win *w, int x, int y, int cx, int cy)
         HWND h = w->hwnd;
         int ncx = cx, ncy = cy;
         if (!aw_minmax_clamp(w, &ncx, &ncy) || !(w = from(h)))
-            return;
+            return 0;
         if (ncx != cx || ncy != cy) {
             cx = ncx;
             cy = ncy;
             if (w->xwin)
                 plat_window_move(w->xwin, x, y, cx > 0 ? cx : 1, cy > 0 ? cy : 1);
             if (x == oldx && y == oldy && cx == oldw && cy == oldh)
-                return;
+                return 0;
         }
     }
     apply_geometry(w, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE, 1);
-    WINDOWPOS wp;
-    memset(&wp, 0, sizeof wp);
-    wp.hwnd = w->hwnd;
-    wp.x = x;
-    wp.y = y;
-    wp.cx = cx;
-    wp.cy = cy;
-    wp.flags = SWP_NOZORDER | SWP_NOACTIVATE | ((x == oldx && y == oldy) ? SWP_NOMOVE : 0) |
-               ((cx == oldw && cy == oldh) ? SWP_NOSIZE : 0);
-    aw_call_proc(w, WM_WINDOWPOSCHANGED, 0, (LPARAM)&wp, w->unicode);
+    aw_win *cur = from(w->hwnd);
+    if (!cur || cur->destroyed)
+        return 0;
+    WINDOWPOS *wp = &cur->configure_pos;
+    memset(wp, 0, sizeof *wp);
+    wp->hwnd = cur->hwnd;
+    wp->x = x;
+    wp->y = y;
+    wp->cx = cx;
+    wp->cy = cy;
+    wp->flags = SWP_NOZORDER | SWP_NOACTIVATE | ((x == oldx && y == oldy) ? SWP_NOMOVE : 0) |
+                ((cx == oldw && cy == oldh) ? SWP_NOSIZE : 0);
+    return 1;
 }
 
 API(user32, BOOL, SetWindowPos, (HWND h, HWND after, int x, int y, int cx, int cy, UINT flags))

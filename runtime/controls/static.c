@@ -207,6 +207,12 @@ static LRESULT st_msg(HWND hwnd, st_t *s, UINT msg, WPARAM wp, LPARAM lp, int *h
         st_draw(hwnd, s, hdc, &rc, style);
         return 0;
     }
+    case WM_NCHITTEST:
+        /* without SS_NOTIFY the mouse goes to what is behind, e.g. controls the static frames */
+        if (style & SS_NOTIFY)
+            break;
+        *handled = 1;
+        return -1; /* HTTRANSPARENT */
     case WM_ERASEBKGND:
         return 1;
     case WM_LBUTTONDOWN:

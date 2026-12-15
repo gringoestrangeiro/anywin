@@ -4,7 +4,9 @@
  * RegisterDragDrop keeps the window's IDropTarget (one reference) in a window property, as Windows
  * does, until RevokeDragDrop; no drag source exists in this runtime, so the target is never called.
  * ReleaseStgMedium frees a STGMEDIUM by its type as documented: the data is freed only when
- * pUnkForRelease is NULL, otherwise that object is released and owns the data. */
+ * pUnkForRelease is NULL, otherwise that object is released and owns the data.
+ * No OLE server is registered, so OleCreate fails as for an unknown class, and with no other
+ * application to drop on, DoDragDrop ends as a cancelled drag. */
 #include "user32_int.h"
 
 #define S_OK 0
@@ -130,4 +132,49 @@ API(ole32, void, ReleaseStgMedium, (aw_stgmedium *m))
         m->pUnkForRelease->vtbl->Release(m->pUnkForRelease);
         m->pUnkForRelease = NULL;
     }
+}
+
+#define REGDB_E_CLASSNOTREG ((HRESULT)0x80040154u)
+#define DRAGDROP_S_CANCEL ((HRESULT)0x00040101)
+
+API(ole32, HRESULT, OleCreate, (const void *clsid, const void *iid, DWORD renderopt, void *format, void *site,
+                                void *storage, void **out))
+{
+    (void)renderopt;
+    (void)format;
+    (void)site;
+    (void)storage;
+    if (!out)
+        return E_INVALIDARG;
+    *out = NULL;
+    return clsid && iid ? REGDB_E_CLASSNOTREG : E_INVALIDARG;
+}
+
+/* tells an object that supports IRunnableObject; any other object needs nothing and gives S_OK */
+API(ole32, HRESULT, OleSetContainedObject, (aw_unknown * object, BOOL contained))
+{
+    static const struct {
+        uint32_t d1;
+        uint16_t d2, d3;
+        uint8_t d4[8];
+    } iid_runnable = {0x00000126, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
+    if (!object)
+        return E_INVALIDARG;
+    void *runnable = NULL;
+    if (object->vtbl->QueryInterface(object, &iid_runnable, &runnable) < 0 || !runnable)
+        return S_OK;
+    /* IUnknown, GetRunningClass, Run, IsRunning, LockRunning, SetContainedObject */
+    void **vtbl = *(void ***)runnable;
+    HRESULT hr = ((HRESULT(WINAPI *)(void *, BOOL))vtbl[7])(runnable, contained);
+    ((aw_unknown *)runnable)->vtbl->Release((aw_unknown *)runnable);
+    return hr;
+}
+
+API(ole32, HRESULT, DoDragDrop, (void *data, void *source, DWORD ok_effects, DWORD *effect))
+{
+    (void)ok_effects;
+    if (!data || !source || !effect)
+        return E_INVALIDARG;
+    *effect = 0; /* DROPEFFECT_NONE */
+    return DRAGDROP_S_CANCEL;
 }

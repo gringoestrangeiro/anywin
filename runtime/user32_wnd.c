@@ -38,34 +38,24 @@ aw_win *aw_win_from_hwnd(HWND h)
     if (!v || (v & 0xF) != 8 || ((uint64_t)v >> 32))
         return NULL;
     aw_win *w = &g_windows[(v >> 4) & 0xFFF];
-    if (w->used && !w->destroyed && w->hwnd == h)
+    /* a window being destroyed (w->destroyed) stays a valid window, as on Windows, until it is freed
+     * after WM_NCDESTROY: its handlers read its id, properties and parent */
+    if (w->used && w->hwnd == h)
         return w;
     return NULL;
 }
 
-/* A window being destroyed: DestroyWindow marks it before WM_DESTROY, so the public calls no
- * longer see it, but on Windows a control and its parent are still valid windows while they get
- * WM_DESTROY. Controls use these to send their parent what Windows sends at that point
- * (WM_DELETEITEM). */
-static aw_win *win_any(HWND h)
-{
-    uintptr_t v = (uintptr_t)h;
-    if (!v || (v & 0xF) != 8 || ((uint64_t)v >> 32))
-        return NULL;
-    aw_win *w = &g_windows[(v >> 4) & 0xFFF];
-    return w->used && w->hwnd == h ? w : NULL;
-}
-
+/* What controls tell their parent while either one is being destroyed (WM_DELETEITEM). */
 UINT aw_dying_ctrl_id(HWND h)
 {
-    aw_win *w = win_any(h);
+    aw_win *w = aw_win_from_hwnd(h);
     return w && w->parent ? (UINT)w->id : 0;
 }
 
 /* a pointer-sized window extra value of a window, even one being destroyed (set: write v) */
 LONG_PTR aw_dying_window_ptr(HWND h, int off, int set, LONG_PTR v)
 {
-    aw_win *w = win_any(h);
+    aw_win *w = aw_win_from_hwnd(h);
     if (!w || off < 0 || off + (int)sizeof(LONG_PTR) > w->extra_size)
         return 0;
     LONG_PTR old;
@@ -77,8 +67,8 @@ LONG_PTR aw_dying_window_ptr(HWND h, int off, int set, LONG_PTR v)
 
 LRESULT aw_send_parent_dying(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    aw_win *w = win_any(h);
-    aw_win *p = w ? win_any(w->parent ? w->parent : w->owner) : NULL;
+    aw_win *w = aw_win_from_hwnd(h);
+    aw_win *p = w ? aw_win_from_hwnd(w->parent ? w->parent : w->owner) : NULL;
     return p ? aw_call_proc(p, msg, wp, lp, 1) : 0;
 }
 
@@ -298,6 +288,9 @@ typedef struct {
     char *name_a, *class_a;
 } create_blk;
 
+extern HMENU WINAPI __aw_user32_LoadMenuW(HINSTANCE, LPCWSTR); /* user32_menures.c */
+extern BOOL WINAPI __aw_user32_DestroyMenu(HMENU);             /* menu.c */
+
 /* the structure in the window procedure's charset, or in both (for the WH_CBT hooks, A or W) */
 static void build_cs(create_blk *b, aw_win *w, const WCHAR *cls, void *param, int x, int y, int cx, int cy,
                      HWND parent, HMENU menu, HINSTANCE hinst, DWORD style, DWORD exstyle, int both)
@@ -436,6 +429,8 @@ static HWND create_window(DWORD exstyle, const void *clsp, const void *name, DWO
         w->id = (INT_PTR)menu;
     else
         w->menu = menu;
+    if (!is_child && !is_msg && !menu && (c->menu_name || c->menu_id)) /* the class's menu resource */
+        w->menu = __aw_user32_LoadMenuW(c->hinst, c->menu_name ? c->menu_name : (const WCHAR *)c->menu_id);
     if (c->cb_wnd > 0) {
         w->extra_size = c->cb_wnd;
         w->extra = calloc(1, (size_t)c->cb_wnd);
@@ -636,8 +631,10 @@ void aw_destroy_window_internal(aw_win *w)
     aw_call_proc(w, WM_DESTROY, 0, 0, w->unicode);
     for (int guard = 0; guard < AW_MAX_WINDOWS; guard++) {
         aw_win *c = w->first_child ? aw_win_from_hwnd(w->first_child) : NULL;
+        while (c && c->destroyed) /* one further up the stack is destroying it */
+            c = c->next_sib ? aw_win_from_hwnd(c->next_sib) : NULL;
         if (!c) {
-            if (w->first_child) {
+            if (w->first_child && !aw_win_from_hwnd(w->first_child)) {
                 /* a stale link; drop it */
                 w->first_child = NULL;
                 w->last_child = NULL;
@@ -660,9 +657,14 @@ void aw_destroy_window_internal(aw_win *w)
         if (q->hover == h)
             q->hover = NULL;
     }
-    if (w->parent)
+    if (w->parent) {
+        HWND parent = w->parent;
         aw_unlink_child(w);
+        w->parent = parent; /* out of the sibling list, but GetParent still names it in WM_NCDESTROY */
+    }
     aw_call_proc(w, WM_NCDESTROY, 0, 0, w->unicode);
+    if (w->menu) /* a window's menu goes with it */
+        __aw_user32_DestroyMenu(w->menu);
     aw_win_free(w);
 }
 
@@ -705,7 +707,9 @@ API(user32, HWND, GetParent, (HWND h))
     aw_win *w = aw_win_from_hwnd(h);
     if (!w) return NULL;
     if (w->parent) return w->parent;
-    return w->owner;
+    /* the owner only for popups: an owned overlapped window has no parent (GWLP_HWNDPARENT and
+     * GetWindow(GW_OWNER) still name the owner) */
+    return (w->style & WS_POPUP) ? w->owner : NULL;
 }
 
 API(user32, HWND, GetAncestor, (HWND h, UINT flags))

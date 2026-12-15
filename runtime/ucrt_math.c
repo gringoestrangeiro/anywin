@@ -315,3 +315,6 @@ API(msvcrt, Fc, _FCmulcr, (Fc z, float r)) { Fc c = {{z._Val[0] * r, z._Val[1] *
 API(msvcrt, Dc, _Cmulcc, (Dc a, Dc b)) { return dc_out(dc_in(a) * dc_in(b)); }
 API(msvcrt, Dc, _LCmulcc, (Dc a, Dc b)) { return dc_out(dc_in(a) * dc_in(b)); }
 API(msvcrt, Fc, _FCmulcc, (Fc a, Fc b)) { return fc_out(fc_in(a) * fc_in(b)); }
+
+/* the integer absolute value; INT_MIN stays INT_MIN, as on Windows */
+API(msvcrt, int, abs, (int v)) { return v < 0 ? (int)(0u - (unsigned)v) : v; }

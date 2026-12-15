@@ -175,7 +175,7 @@ API(kernel32, BOOL, GetOverlappedResult, (HANDLE h, void *ov, DWORD *transferred
     if (st) {
         if (transferred)
             *transferred = 0;
-        return fail_err(st == STATUS_CANCELLED ? ERR_OPERATION_ABORTED : aw_errno_to_win(EIO)), FALSE;
+        return fail_err(aw_ntstatus_to_win((uint32_t)st)), FALSE;
     }
     if (transferred)
         *transferred = (DWORD)AW_OV_BYTES(ov);
@@ -396,6 +396,18 @@ API(kernel32, UINT, GetWindowsDirectoryW, (WCHAR *buf, UINT len))
     for (UINT i = 0; i < need; i++)
         buf[i] = (WCHAR)(unsigned char)dir[i];
     return need - 1;
+}
+
+/* GetSystemWindowsDirectory is the Windows directory for a desktop process (it differs only for
+ * services running in session 0). */
+API(kernel32, UINT, GetSystemWindowsDirectoryA, (char *buf, UINT len))
+{
+    return __aw_kernel32_GetWindowsDirectoryA(buf, len);
+}
+
+API(kernel32, UINT, GetSystemWindowsDirectoryW, (WCHAR *buf, UINT len))
+{
+    return __aw_kernel32_GetWindowsDirectoryW(buf, len);
 }
 
 /* ReplaceFileW: the replacement takes the place of the replaced file; with a backup name the old

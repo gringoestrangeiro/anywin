@@ -41,6 +41,31 @@ API(kernel32, DWORD, GetActiveProcessorCount, (WORD group))
 
 API(kernel32, DWORD, GetVersion, (void)) { return 10u | (0u << 8) | (19045u << 16); }
 
+/* The product type of the Windows edition this runtime presents (Windows 10 Pro, as the registry
+ * reports it in advapi32.c). RtlGetProductInfo is the ntdll form used by version helpers. */
+#define PRODUCT_PROFESSIONAL 0x00000030u
+
+API(ntdll, BYTE, RtlGetProductInfo,
+    (DWORD major, DWORD minor, DWORD sp_major, DWORD sp_minor, DWORD *type))
+{
+    (void)major;
+    (void)minor;
+    (void)sp_major;
+    (void)sp_minor;
+    if (!type)
+        return FALSE;
+    *type = PRODUCT_PROFESSIONAL;
+    return TRUE;
+}
+
+API(kernel32, BOOL, GetProductInfo,
+    (DWORD major, DWORD minor, DWORD sp_major, DWORD sp_minor, DWORD *type))
+{
+    if (!type)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    return __aw_ntdll_RtlGetProductInfo(major, minor, sp_major, sp_minor, type) ? TRUE : FALSE;
+}
+
 API(kernel32, UINT, GetErrorMode, (void)) { return __atomic_load_n(&aw_error_mode, __ATOMIC_RELAXED); }
 
 /* The thread's own error mode (Windows 7+): SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX and

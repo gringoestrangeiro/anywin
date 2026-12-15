@@ -481,6 +481,76 @@ static HBITMAP bitmap_from_packed(const void *bmi, size_t total, int dib_section
     return hb;
 }
 
+/* ---- brushes from a LOGBRUSH ---------------------------------------------------------------- */
+
+extern LPVOID WINAPI __aw_kernel32_GlobalLock(HGLOBAL h) __attribute__((weak));
+extern BOOL WINAPI __aw_kernel32_GlobalUnlock(HGLOBAL h) __attribute__((weak));
+extern HBRUSH WINAPI __aw_gdi32_CreateHatchBrush(int, COLORREF);
+extern HBRUSH WINAPI __aw_gdi32_CreatePatternBrush(HBITMAP);
+
+/* LOGBRUSH (Win32 ABI): lbHatch is pointer sized */
+typedef struct {
+    UINT lbStyle;
+    COLORREF lbColor;
+    ULONG_PTR lbHatch;
+} logbrush_t;
+
+/* a pattern brush from a packed DIB with an RGB colour table */
+static HBRUSH dib_brush(const void *bmi, ULONG_PTR source)
+{
+    dib_t di;
+    if (!bmi || !dib_parse(bmi, 0, NULL, &di) || is_rle(&di))
+        return NULL;
+    aw_surface *src = dib_surface(&di, (const uint8_t *)bmi + packed_header_size(bmi), di.h, 0);
+    gdi_obj *o = gdi_alloc_obj(GDI_OBJ_BRUSH);
+    o->u.brush.style = 5; /* BS_DIBPATTERN */
+    o->u.brush.source = source;
+    o->u.brush.pat = surface_new(di.w, di.h);
+    for (int y = 0; y < di.h; y++)
+        memcpy(surface_row(o->u.brush.pat, y), surface_row(src, y), sizeof(uint32_t) * (size_t)di.w);
+    surface_free(src);
+    return (HBRUSH)gdi_obj_handle(o);
+}
+
+API(gdi32, HBRUSH, CreateBrushIndirect, (const logbrush_t *lb))
+{
+    if (!lb) {
+        aw_set_last_error(AW_ERROR_INVALID_PARAMETER_87);
+        return NULL;
+    }
+    switch (lb->lbStyle) {
+    case BS_SOLID:
+        return __aw_gdi32_CreateSolidBrush(lb->lbColor);
+    case BS_NULL: {
+        gdi_obj *o = gdi_alloc_obj(GDI_OBJ_BRUSH);
+        o->u.brush.style = BS_NULL;
+        return (HBRUSH)gdi_obj_handle(o);
+    }
+    case BS_HATCHED:
+        return __aw_gdi32_CreateHatchBrush((int)lb->lbHatch, lb->lbColor);
+    case 3: /* BS_PATTERN */
+        return __aw_gdi32_CreatePatternBrush((HBITMAP)lb->lbHatch);
+    case 5: /* BS_DIBPATTERN: lbHatch is a global memory handle to a packed DIB */
+    case 6: /* BS_DIBPATTERNPT: a pointer to it */
+        if ((lb->lbColor & 0xFFFF) == 0 /* DIB_RGB_COLORS */ && lb->lbHatch) {
+            const void *bmi = (const void *)lb->lbHatch;
+            int locked = lb->lbStyle == 5 && __aw_kernel32_GlobalLock && __aw_kernel32_GlobalUnlock;
+            if (locked)
+                bmi = __aw_kernel32_GlobalLock((HGLOBAL)lb->lbHatch);
+            HBRUSH br = dib_brush(bmi, lb->lbHatch);
+            if (locked)
+                __aw_kernel32_GlobalUnlock((HGLOBAL)lb->lbHatch);
+            if (br)
+                return br;
+        }
+        break;
+    default:
+        break;
+    }
+    aw_set_last_error(AW_ERROR_INVALID_PARAMETER_87);
+    return NULL;
+}
+
 /* LoadImage(IMAGE_BITMAP) and LoadBitmap: an RT_BITMAP resource (name: an id or a UTF-16 name),
  * or with from_file a .bmp file (Windows path in UTF-8).  The predefined OBM_* bitmaps (module NULL) are
  * not provided: NULL. */

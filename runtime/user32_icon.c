@@ -2,6 +2,7 @@
  * decoding (BMP DIB entries), LoadIcon/LoadCursor/LoadImage, DrawIconEx (S5).
  * PNG-compressed icon entries are not decoded yet: such entries are skipped. */
 #include "user32_int.h"
+#include <pthread.h>
 
 #define IDI_FIRST 32512
 #define IDI_LAST 32518
@@ -17,6 +18,64 @@
 
 static aw_icon *system_cache[64];
 static aw_icon *cursor_cache[64];
+
+/* The live icon and cursor objects, sorted by address. A handle is one of them. A value that is not one (a freed
+ * object, or something a program got from elsewhere) is refused with NULL, as on Windows; it is never read. */
+static aw_icon **live_icons;
+static size_t live_n, live_cap;
+static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static size_t live_find(uintptr_t key, int *found)
+{
+    size_t lo = 0, hi = live_n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if ((uintptr_t)live_icons[mid] < key)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    *found = lo < live_n && (uintptr_t)live_icons[lo] == key;
+    return lo;
+}
+
+static int live_add(aw_icon *ic)
+{
+    int found = 0, ok = 1;
+    pthread_mutex_lock(&live_lock);
+    size_t at = live_find((uintptr_t)ic, &found);
+    if (!found) {
+        if (live_n == live_cap) {
+            size_t cap = live_cap ? live_cap * 2 : 64;
+            aw_icon **v = realloc(live_icons, cap * sizeof *v);
+            if (!v)
+                ok = 0;
+            else {
+                live_icons = v;
+                live_cap = cap;
+            }
+        }
+        if (ok) {
+            memmove(&live_icons[at + 1], &live_icons[at], (live_n - at) * sizeof *live_icons);
+            live_icons[at] = ic;
+            live_n++;
+        }
+    }
+    pthread_mutex_unlock(&live_lock);
+    return ok;
+}
+
+static void live_remove(aw_icon *ic)
+{
+    int found = 0;
+    pthread_mutex_lock(&live_lock);
+    size_t at = live_find((uintptr_t)ic, &found);
+    if (found) {
+        memmove(&live_icons[at], &live_icons[at + 1], (live_n - at - 1) * sizeof *live_icons);
+        live_n--;
+    }
+    pthread_mutex_unlock(&live_lock);
+}
 
 /* ------------------------------------------------------------------ objects */
 aw_icon *aw_icon_alloc(int w, int h, int cursor)
@@ -35,6 +94,11 @@ aw_icon *aw_icon_alloc(int w, int h, int cursor)
             return NULL;
         }
     }
+    if (!live_add(ic)) {
+        free(ic->argb);
+        free(ic);
+        return NULL;
+    }
     return ic;
 }
 
@@ -42,6 +106,7 @@ void aw_icon_free(aw_icon *ic)
 {
     if (!ic || ic->shared)
         return;
+    live_remove(ic);
     if (ic->xcursor)
         plat_cursor_free(ic->xcursor);
     free(ic->argb);
@@ -53,8 +118,11 @@ aw_icon *aw_icon_from_handle(HICON h)
 {
     if (!h)
         return NULL;
-    aw_icon *ic = (aw_icon *)h;
-    return ic->magic == AW_ICON_MAGIC ? ic : NULL;
+    int found = 0;
+    pthread_mutex_lock(&live_lock);
+    live_find((uintptr_t)h, &found);
+    pthread_mutex_unlock(&live_lock);
+    return found ? (aw_icon *)h : NULL;
 }
 
 /* ------------------------------------------------------------------ procedural system icons */
@@ -430,6 +498,59 @@ API(user32, HICON, CopyIcon, (HICON h))
     ic->hoty = src->hoty;
     ic->idc = src->idc;
     return (HICON)ic;
+}
+
+/* GetIconInfo: the caller gets new bitmaps and deletes them. The AND mask is white where the icon is
+ * transparent. The colour bitmap keeps the alpha channel only when the icon has partial transparency,
+ * so that CreateIconIndirect of the result gives the same icon. A system cursor has no image here (the
+ * X server draws it): it reports a transparent image of the system cursor size. */
+extern HBITMAP WINAPI __aw_gdi32_CreateBitmap(int, int, UINT, UINT, const void *);
+extern BOOL WINAPI __aw_gdi32_DeleteObject(HGDIOBJ);
+
+API(user32, BOOL, GetIconInfo, (HICON h, ICONINFO *ii))
+{
+    aw_icon *ic = aw_icon_from_handle(h);
+    if (!ic) {
+        aw_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */);
+        return FALSE;
+    }
+    if (!ii) {
+        aw_set_last_error(87 /* ERROR_INVALID_PARAMETER */);
+        return FALSE;
+    }
+    int w = ic->argb ? ic->w : aw_system_metric(13), hh = ic->argb ? ic->h : aw_system_metric(14);
+    HBITMAP mask = __aw_gdi32_CreateBitmap(w, hh, 1, 1, NULL);
+    HBITMAP color = __aw_gdi32_CreateBitmap(w, hh, 1, 32, NULL);
+    aw_surface *ms = mask ? gdi_bitmap_surface(mask) : NULL;
+    aw_surface *cs = color ? gdi_bitmap_surface(color) : NULL;
+    if (!ms || !cs) {
+        if (mask) __aw_gdi32_DeleteObject(mask);
+        if (color) __aw_gdi32_DeleteObject(color);
+        aw_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return FALSE;
+    }
+    int partial = 0;
+    for (size_t i = 0; ic->argb && i < (size_t)w * hh && !partial; i++)
+        partial = (ic->argb[i] >> 24) != 0 && (ic->argb[i] >> 24) != 0xFF;
+    for (int y = 0; y < hh; y++)
+        for (int x = 0; x < w; x++) {
+            uint32_t p = ic->argb ? ic->argb[(size_t)y * w + x] : 0;
+            int clear = !(p >> 24);
+            surface_row(ms, y)[x] = clear ? 0x00FFFFFFu : 0;
+            surface_row(cs, y)[x] = clear ? 0 : partial ? p : p & 0x00FFFFFFu;
+        }
+    ii->fIcon = !ic->is_cursor;
+    if (ic->is_cursor) {
+        int centred = !ic->argb && ic->idc != IDC_FIRST; /* IDC_ARROW points at its top-left */
+        ii->xHotspot = ic->argb ? (DWORD)ic->hotx : centred ? (DWORD)w / 2 : 0;
+        ii->yHotspot = ic->argb ? (DWORD)ic->hoty : centred ? (DWORD)hh / 2 : 0;
+    } else { /* an icon's hot spot is always its centre */
+        ii->xHotspot = (DWORD)w / 2;
+        ii->yHotspot = (DWORD)hh / 2;
+    }
+    ii->hbmMask = mask;
+    ii->hbmColor = color;
+    return TRUE;
 }
 
 API(user32, BOOL, DrawIconEx, (HDC hdc, int x, int y, HICON h, int cxw, int cyh, UINT step, HBRUSH br, UINT flags))

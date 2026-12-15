@@ -792,10 +792,13 @@ API(user32, BOOL, GetWindowPlacement, (HWND h, WINDOWPLACEMENT *wp))
         aw_set_last_error(AW_ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (wp->length != sizeof *wp) {
+    /* Programs sometimes pass a zeroed WINDOWPLACEMENT (length 0) to GetWindowPlacement; Windows
+     * fills it in, while SetWindowPlacement needs the size. */
+    if (wp->length != 0 && wp->length != sizeof *wp) {
         aw_set_last_error(AW_ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    wp->length = sizeof *wp;
     wp->flags = 0;
     if (__aw_user32_IsIconic(h))
         wp->showCmd = AW_SW_SHOWMINIMIZED;
@@ -902,4 +905,30 @@ API(user32, void, NotifyWinEvent, (DWORD event, HWND h, LONG object, LONG child)
     (void)h;
     (void)object;
     (void)child;
+}
+
+/* WinHelp: there is no help viewer, so every request for help fails. HELP_QUIT asks for nothing to be
+ * shown and succeeds, as with no help window open. */
+static BOOL win_help(UINT command)
+{
+    if (command == 2 /* HELP_QUIT */)
+        return TRUE;
+    aw_set_last_error(50 /* ERROR_NOT_SUPPORTED */);
+    return FALSE;
+}
+
+API(user32, BOOL, WinHelpA, (HWND h, LPCSTR file, UINT command, ULONG_PTR data))
+{
+    (void)h;
+    (void)file;
+    (void)data;
+    return win_help(command);
+}
+
+API(user32, BOOL, WinHelpW, (HWND h, LPCWSTR file, UINT command, ULONG_PTR data))
+{
+    (void)h;
+    (void)file;
+    (void)data;
+    return win_help(command);
 }

@@ -1,0 +1,7 @@
+101 RCDATA { "payload-one\0" }
+202 RCDATA { "payload-two\0" }
+7 CUSTOMKIND { "other\0" }
+STRINGTABLE
+{
+    5, "from the data file"
+}

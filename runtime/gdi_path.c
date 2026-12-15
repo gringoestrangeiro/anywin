@@ -159,6 +159,38 @@ void gdi_path_ellipse(gdi_dc *d, int l, int t, int r, int b)
     p->new_stroke = 1;
 }
 
+void gdi_path_roundrect(gdi_dc *d, int l, int t, int r, int b, int ew, int eh)
+{
+    RECT q;
+    if (!shape_box(d, l, t, r, b, &q))
+        return;
+    ew = abs(ew);
+    eh = abs(eh);
+    if (ew > q.right - q.left)
+        ew = q.right - q.left;
+    if (eh > q.bottom - q.top)
+        eh = q.bottom - q.top;
+    if (!ew || !eh) {
+        gdi_path_rect(d, l, t, r, b);
+        return;
+    }
+    const double k = 1.0 - 0.5522847498307936;
+    double rx = ew / 2.0, ry = eh / 2.0;
+    double L = q.left, T = q.top, R = q.right, B = q.bottom;
+    /* four corner arcs; each straight side joins two of them, CLOSEFIGURE draws the right one */
+    double pts[16][2] = {
+        {R, T + ry}, {R, T + k * ry}, {R - k * rx, T}, {R - rx, T},
+        {L + rx, T}, {L + k * rx, T}, {L, T + k * ry}, {L, T + ry},
+        {L, B - ry}, {L, B - k * ry}, {L + k * rx, B}, {L + rx, B},
+        {R - rx, B}, {R - k * rx, B}, {R, B - k * ry}, {R, B - ry},
+    };
+    struct gdi_path *p = d->path;
+    for (int i = 0; i < 16; i++)
+        add_pt(p, round_i(pts[i][0]), round_i(pts[i][1]),
+               i == 0 ? PT_MOVETO : i % 4 == 0 ? PT_LINETO : i == 15 ? PT_BEZIERTO | PT_CLOSEFIGURE : PT_BEZIERTO);
+    p->new_stroke = 1;
+}
+
 /* ---- Bezier flattening ------------------------------------------------------------------ */
 
 typedef struct {
@@ -433,7 +465,7 @@ API(gdi32, BOOL, StrokePath, (HDC hdc)) { return consume(hdc, 0, 1); }
 API(gdi32, BOOL, FillPath, (HDC hdc)) { return consume(hdc, 1, 0); }
 API(gdi32, BOOL, StrokeAndFillPath, (HDC hdc)) { return consume(hdc, 1, 1); }
 
-/* the path's interior as a region, in device coordinates (as Windows returns it) */
+/* the path's interior as a region, in device coordinates relative to the DC origin */
 API(gdi32, HRGN, PathToRegion, (HDC hdc))
 {
     gdi_dc *d = closed_path_dc(hdc);
@@ -444,6 +476,7 @@ API(gdi32, HRGN, PathToRegion, (HDC hdc))
     gdi_obj *o = gdi_alloc_obj(GDI_OBJ_REGION);
     rgn_init(&o->u.rgn);
     path_region(&flat, d->poly_fill == WINDING, &o->u.rgn);
+    rgn_offset(&o->u.rgn, -d->org_x, -d->org_y);
     free_flat(&flat);
     gdi_path_free(d);
     return (HRGN)gdi_obj_handle(o);
@@ -460,34 +493,12 @@ API(gdi32, BOOL, SelectClipPath, (HDC hdc, int mode))
     }
     struct gdi_path flat;
     flatten(d->path, &flat);
-    aw_region g, t;
+    aw_region g;
     rgn_init(&g);
-    rgn_init(&t);
     path_region(&flat, d->poly_fill == WINDING, &g);
-    switch (mode) {
-    case RGN_AND:
-        rgn_intersect(&d->clip, &g);
-        break;
-    case RGN_OR:
-        rgn_union(&d->clip, &g);
-        break;
-    case RGN_DIFF:
-        rgn_subtract(&d->clip, &g);
-        break;
-    case RGN_XOR:
-        rgn_copy(&t, &g);
-        rgn_subtract(&t, &d->clip);
-        rgn_subtract(&d->clip, &g);
-        rgn_union(&d->clip, &t);
-        break;
-    default: /* RGN_COPY */
-        rgn_copy(&d->clip, &g);
-        break;
-    }
-    rgn_intersect(&d->clip, &d->vis);
-    gdi_clip_update(d);
+    rgn_offset(&g, -d->org_x, -d->org_y);
+    gdi_clip_select(d, &g, mode);
     rgn_free(&g);
-    rgn_free(&t);
     free_flat(&flat);
     gdi_path_free(d);
     return TRUE;

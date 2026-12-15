@@ -506,6 +506,27 @@ API(kernel32, int, GetTimeFormatW, (DWORD lcid, DWORD flags, const SYSTEMTIME *s
     return emit(strdup(buf), out, cch);
 }
 
+API(kernel32, int, GetTimeFormatA, (DWORD lcid, DWORD flags, const SYSTEMTIME *st, const char *fmt, char *out,
+                                    int cch))
+{
+    WCHAR *wf = fmt ? aw_u2w(fmt, -1) : NULL;
+    WCHAR w[1024];
+    int n = __aw_kernel32_GetTimeFormatW(lcid, flags, st, wf, w, 1024);
+    free(wf);
+    if (!n)
+        return 0;
+    char *u = aw_w2u(w, -1);
+    int need = u ? (int)strlen(u) + 1 : 0;
+    if (u && cch && (!out || cch < need)) {
+        free(u);
+        return fail(ERR_INSUFFICIENT_BUFFER), 0;
+    }
+    if (u && cch)
+        memcpy(out, u, (size_t)need);
+    free(u);
+    return need;
+}
+
 /* ---- time zone ------------------------------------------------------------------------ */
 typedef struct {
     LONG Bias;

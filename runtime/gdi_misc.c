@@ -70,6 +70,7 @@ API(gdi32, HBITMAP, CreateBitmap, (int w, int h, UINT planes, UINT bpp, const vo
     aw_surface *s = surface_new(w, h);
     gdi_obj *o = gdi_alloc_obj(GDI_OBJ_BITMAP);
     o->u.bmp = s;
+    o->mono = planes == 1 && bpp == 1;
     if (bits) {
         /* DDB scan lines are WORD aligned, top row first; planes are taken as one bit field */
         int depth = (int)(bpp * planes);
@@ -167,7 +168,7 @@ static int get_object(HGDIOBJ h, int count, void *buf, int wide)
     }
     case GDI_OBJ_BRUSH: {
         aw_logbrush b = {(UINT)o->u.brush.style, o->u.brush.color,
-                         o->u.brush.style == BS_HATCHED ? (ULONG_PTR)o->u.brush.hatch : 0};
+                         o->u.brush.style == BS_HATCHED ? (ULONG_PTR)o->u.brush.hatch : o->u.brush.source};
         return put_obj(buf, count, &b, sizeof b);
     }
     case GDI_OBJ_FONT: {
@@ -198,14 +199,19 @@ static int get_object(HGDIOBJ h, int count, void *buf, int wide)
             return sizeof(aw_bitmap);
         if (di) {
             ds.dsBm.bmBits = sf->mem;
+            if (sf->copy) {
+                ds.dsBm.bmBits = sf->copy->bits;
+                ds.dsBm.bmBitsPixel = 24;
+                ds.dsBm.bmWidthBytes = sf->copy->stride;
+            }
             if (count >= (int)sizeof ds) {
                 ds.dsBmih.biSize = sizeof ds.dsBmih;
                 ds.dsBmih.biWidth = sf->w;
                 ds.dsBmih.biHeight = sf->h; /* positive even for a top-down section, as Windows */
                 ds.dsBmih.biPlanes = 1;
-                ds.dsBmih.biBitCount = 32;
+                ds.dsBmih.biBitCount = ds.dsBm.bmBitsPixel;
                 ds.dsBmih.biCompression = di->compression;
-                ds.dsBmih.biSizeImage = (DWORD)(sf->w * 4 * sf->h);
+                ds.dsBmih.biSizeImage = (DWORD)(ds.dsBm.bmWidthBytes * sf->h);
                 if (di->compression == 3 /* BI_BITFIELDS */)
                     memcpy(ds.dsBitfields, di->masks, sizeof ds.dsBitfields);
                 ds.dshSection = di->section;
@@ -262,6 +268,31 @@ API(gdi32, HGDIOBJ, GetCurrentObject, (HDC hdc, UINT type))
     default:
         return NULL;
     }
+}
+
+/* OBJ_*: the handle's type value, except that a display DC (CreateDC) is OBJ_DC */
+API(gdi32, DWORD, GetObjectType, (HGDIOBJ h))
+{
+    gdi_obj *o = gdi_get(h, 0);
+    if (!o) {
+        aw_set_last_error(6);
+        return 0;
+    }
+    if (o->type == GDI_OBJ_MEMDC && o->u.dc->is_display)
+        return GDI_OBJ_DC;
+    return (DWORD)o->type;
+}
+
+/* GDI calls are never batched here; the limit is per thread state that reads back (default 20) */
+static __thread DWORD batch_limit;
+
+API(gdi32, DWORD, GdiGetBatchLimit, (void)) { return batch_limit ? batch_limit : 20; }
+
+API(gdi32, DWORD, GdiSetBatchLimit, (DWORD limit))
+{
+    DWORD old = batch_limit ? batch_limit : 20;
+    batch_limit = limit; /* 0 restores the default */
+    return old;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -493,6 +524,40 @@ API(gdi32, COLORREF, SetPixel, (HDC hdc, int x, int y, COLORREF color))
     r.bottom = dy + 1;
     gdi_mark(d, &r);
     return color & 0x00FFFFFFu;
+}
+
+API(gdi32, BOOL, SetPixelV, (HDC hdc, int x, int y, COLORREF color))
+{
+    return __aw_gdi32_SetPixel(hdc, x, y, color) != AW_CLR_INVALID;
+}
+
+/* the colour the device shows for `color`: itself on a 32 bpp surface, black or white on a 1 bit
+ * bitmap; PALETTEINDEX values are looked up in the DC's palette */
+API(gdi32, COLORREF, GetNearestColor, (HDC hdc, COLORREF color))
+{
+    gdi_dc *d = gdi_get_dc(hdc);
+    if (!d) {
+        aw_set_last_error(6);
+        return AW_CLR_INVALID;
+    }
+    if ((color >> 24) == 1) {
+        gdi_obj *p = gdi_get(d->pal, GDI_OBJ_PAL);
+        UINT i = color & 0xFFFF;
+        color = 0;
+        if (p && p->u.pal.n) {
+            const aw_palentry *e = &p->u.pal.e[i < (UINT)p->u.pal.n ? i : 0];
+            color = e->peRed | ((COLORREF)e->peGreen << 8) | ((COLORREF)e->peBlue << 16);
+        }
+    }
+    color &= 0x00FFFFFFu;
+    gdi_obj *bo = dc_bitmap(d);
+    if (bo && bo->mono) {
+        int r = color & 0xFF, g = (color >> 8) & 0xFF, b = (color >> 16) & 0xFF;
+        int black = r * r + g * g + b * b;
+        int white = (255 - r) * (255 - r) + (255 - g) * (255 - g) + (255 - b) * (255 - b);
+        return white < black ? 0x00FFFFFFu : 0;
+    }
+    return color;
 }
 
 API(gdi32, int, SetMapMode, (HDC hdc, int mode))

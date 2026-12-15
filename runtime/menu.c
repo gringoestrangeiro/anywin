@@ -74,6 +74,7 @@ static void menu_free(aw_menu *m)
         free(it->text);
     }
     free(m->it);
+    aw_menu_forget(m->self);
     uintptr_t h = (uintptr_t)m->self;
     if (h && h <= (uintptr_t)g_menus_n)
         g_menus[h - 1] = NULL;
@@ -139,8 +140,12 @@ static int item_from_flags(aw_mitem *it, UINT flags, UINT_PTR id, const void *te
         it->popup = 1;
         it->sub = (HMENU)(uintptr_t)id;
         it->id = (UINT)id; /* Windows sets wID of a popup appended with MF_POPUP to the submenu handle */
-        it->fType = flags & (MFT_MENUBARBREAK | MFT_MENUBREAK | MFT_RIGHTJUSTIFY);
-        if (text)
+        it->fType = flags & (MFT_MENUBARBREAK | MFT_MENUBREAK | MFT_RIGHTJUSTIFY | MFT_OWNERDRAW | MFT_BITMAP);
+        if (flags & MF_OWNERDRAW) /* lpNewItem is the item data, not a caption */
+            it->data = (ULONG_PTR)text;
+        else if (flags & MF_BITMAP)
+            it->bmpItem = (HBITMAP)text;
+        else if (text)
             item_set_text(it, text_is_wide ? (const WCHAR *)text : NULL, -1);
         return 1;
     }

@@ -26,7 +26,19 @@ typedef struct aw_surface {
     RECT dirty;     /* union of areas modified since the owner last flushed it */
     int has_dirty;
     void *mem;      /* non-NULL: malloc'd block freed by surface_free although px is wrapped (DIB sections) */
+    struct aw_surface_copy *copy; /* a DIB section in another pixel format: the program's own buffer */
 } aw_surface;
+
+/* The buffer of a 24 bpp DIB section. The program reads and writes it directly while GDI draws on
+ * the surface: drawing is copied out as it is marked dirty, and the program's writes (found by
+ * comparing with what the buffer last held) are copied in before the surface is next used. */
+typedef struct aw_surface_copy {
+    uint8_t *bits;   /* B G R, rows padded to 4 bytes, in the section's own row order */
+    uint8_t *seen;   /* the buffer as the surface last had it */
+    int stride;      /* bytes per row */
+    int top_down;
+} aw_surface_copy;
+void surface_copy_in(aw_surface *s);                    /* no-op without a copy */
 
 aw_surface *surface_new(int w, int h);                 /* zero (black) filled, owns_px */
 aw_surface *surface_wrap(uint32_t *px, int w, int h, int stride); /* does not own px */
@@ -260,7 +272,10 @@ void aw_class_mark_builtin(const WCHAR *name);
 int  aw_menubar_height(HWND hwnd, HMENU menu, int width);
 void aw_menubar_paint(HWND hwnd, HMENU menu, HDC window_dc, const RECT *bar);
 void aw_menubar_track(HWND hwnd, HMENU menu, int x, int y, int vk); /* mouse click at x,y in bar
-                                       (vk = 0) or keyboard activation (x = y = -1, vk = VK_MENU/F10/key) */
+                                       (vk = 0) or keyboard activation (x = y = -1, vk = the mnemonic
+                                       character, 0 for Alt / F10) */
+void aw_menubar_hover(HWND hwnd, HMENU menu, int x, int y); /* pointer over the bar (screen coords);
+                                       hwnd NULL: over no bar */
 int  aw_menu_is_valid(HMENU menu);
 
 /* Top-level window kind for an X window from its styles (used by user32 core):

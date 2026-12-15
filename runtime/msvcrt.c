@@ -8,6 +8,7 @@
  * _initterm_e, _set_new_mode, _configthreadlocale, _set_invalid_parameter_handler, setvbuf.
  * printf-family functions live in printf.c. */
 #include "aw.h"
+#include "k32.h"
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -812,17 +813,31 @@ API(msvcrt, size_t, strftime, (char *s, size_t max, const char *fmt, const struc
 
 API(msvcrt, void *, malloc, (size_t n))
 {
-    return malloc(n);
+    void *p = aw_heap_new(n, 0);
+    if (!p)
+        errno = ENOMEM;
+    return p;
 }
 
 API(msvcrt, void *, calloc, (size_t n, size_t m))
 {
-    return calloc(n, m);
+    size_t total;
+    void *p = __builtin_mul_overflow(n, m, &total) ? NULL : aw_heap_new(total, 1);
+    if (!p)
+        errno = ENOMEM;
+    return p;
 }
 
 API(msvcrt, void *, realloc, (void *p, size_t n))
 {
-    return realloc(p, n);
+    if (p && !n) {
+        free(p);
+        return NULL;
+    }
+    void *q = p ? aw_heap_resize(p, n, 0) : aw_heap_new(n, 0);
+    if (!q)
+        errno = ENOMEM;
+    return q;
 }
 
 API(msvcrt, void, free, (void *p))

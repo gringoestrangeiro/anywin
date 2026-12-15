@@ -338,7 +338,7 @@ static BOOL paint_rgn(HDC hdc, HRGN hrgn, HBRUSH hbr, int use_dc_brush, int inve
     gdi_brush b;
     int rop = R2_COPYPEN;
     if (invert) {
-        b = (gdi_brush){0, 0x00FFFFFFu, 0, 0, NULL};
+        b = (gdi_brush){.fg = 0x00FFFFFFu};
         rop = R2_XORPEN;
     } else {
         int r = gdi_brush_get(d, use_dc_brush ? d->brush : hbr, &b);

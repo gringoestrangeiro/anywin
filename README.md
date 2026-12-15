@@ -31,6 +31,7 @@ the memory, ran as one process instead of nine, and took 17 MB on disk instead o
 | **Fogo Cruzado** | Playable | Nuitka/pygame, sound |
 | **SuperTuxKart 1.5** | Partial | OpenGL; no game controllers |
 | **PuTTY** | Partial | Config dialog and SSH sessions |
+| **Bat To Exe Converter** (64-bit) | Playable | Editor and command line; builds `.exe` files with icon, version information and UPX. Its Run button does not work |
 
 Setup steps for each program, what works, and what is known to be broken:
 **[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)**.
@@ -86,6 +87,9 @@ ANYWIN_STRICT=1 ./app     # stop at the first unimplemented Win32 function
   at run time, so the relinker missed it. Add it and relink:
   `build/anywin --bundle EasyAntiCheat/EasyAntiCheat_x64.dll FarCry5.exe -o FarCry5`.
   `--bundle-all` adds every DLL in the folder tree.
+- **It unpacks its own files** (a DLL or a helper `.exe` written to a temporary folder at run time):
+  run it with `ANYWIN_SAVE_MODULES=some/folder` to keep a copy of what it could not load or start, then
+  relink with `--bundle` for a DLL and `--program` for an `.exe`.
 - **A Direct3D game exits right away**: the DXVK DLLs were not there at relink time (see [Games](#games)).
 
 If a program you care about fails, open an issue with the `--list` output and the log
@@ -141,15 +145,15 @@ Wayland, anti-cheat) are in the [FAQ](FAQ.md).
 
 ## API coverage
 
-[![Windows APIs implemented](docs/img/badge-api-417d422ebd.svg)](docs/COVERAGE.md)
-[![sample imports](docs/img/badge-imports-417d422ebd.svg)](docs/COVERAGE.md)
-[![sample programs](docs/img/badge-programs-417d422ebd.svg)](docs/COVERAGE.md)
-[![runtime exports](docs/img/badge-apis-417d422ebd.svg)](docs/COVERAGE.md)
+[![Windows APIs implemented](docs/img/badge-api-dfc2b77738.svg)](docs/COVERAGE.md)
+[![sample imports](docs/img/badge-imports-dfc2b77738.svg)](docs/COVERAGE.md)
+[![sample programs](docs/img/badge-programs-dfc2b77738.svg)](docs/COVERAGE.md)
+[![runtime exports](docs/img/badge-apis-dfc2b77738.svg)](docs/COVERAGE.md)
 
-[![coverage map](docs/img/progress-417d422ebd.svg)](docs/COVERAGE.md)
+[![coverage map](docs/img/progress-dfc2b77738.svg)](docs/COVERAGE.md)
 
 <!-- coverage-text:start -->
-**Windows APIs implemented: 2,269 / 18,319 (12.39%).** Started modules: 2,269 / 9,082 (24.98%). Sample-program imports: 2,403 / 2,403 (100.00%). Runtime exports: 3,998.
+**Windows APIs implemented: 2,388 / 18,319 (13.04%).** Started modules: 2,388 / 9,083 (26.29%). Sample-program imports: 2,534 / 2,534 (100.00%). Runtime exports: 4,144.
 <!-- coverage-text:end -->
 
 <sub>One square per API. The denominator is Microsoft's Win32 metadata

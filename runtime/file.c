@@ -28,6 +28,19 @@
 #define ERR_BAD_LENGTH 24
 #define ERR_CALL_NOT_IMPLEMENTED 120
 
+/* SECURITY_ATTRIBUTES.bInheritHandle: pointer-sized fields on x64, two pointers in from the start */
+static int sa_inherit(const void *sa)
+{
+    return sa && *(const int *)((const char *)sa + 2 * sizeof(void *)) != 0;
+}
+
+static void file_set_inherit(HANDLE h, int inh)
+{
+    aw_object *o = h && h != INVALID_HANDLE_VALUE ? aw_handle_get(h, H_FILE) : NULL;
+    if (o)
+        *aw_obj_inherit(o) = inh ? 1 : 0;
+}
+
 #define FILE_ATTRIBUTE_READONLY 0x1
 #define FILE_ATTRIBUTE_HIDDEN 0x2
 #define FILE_ATTRIBUTE_DIRECTORY 0x10
@@ -35,6 +48,8 @@
 #define FILE_ATTRIBUTE_REPARSE_POINT 0x400
 #define FILE_FLAG_DELETE_ON_CLOSE 0x04000000u
 #define FILE_FLAG_BACKUP_SEMANTICS 0x02000000u
+#define FILE_FLAG_SEQUENTIAL_SCAN 0x08000000u
+#define FILE_FLAG_RANDOM_ACCESS 0x10000000u
 #define FILE_MAP_COPY 0x1
 #define FILE_MAP_WRITE 0x2
 #define MOVEFILE_REPLACE_EXISTING 0x1
@@ -237,6 +252,10 @@ static HANDLE open_file(const char *wpath, DWORD access, DWORD disp, DWORD flags
         aw_set_last_error(aw_errno_to_win(e));
         return INVALID_HANDLE_VALUE;
     }
+    /* the access-pattern hints: Windows widens (sequential) or drops (random) read-ahead for the
+     * handle, Linux does the same per open file for posix_fadvise */
+    if (flags & (FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_RANDOM_ACCESS) && !(existed && S_ISDIR(st.st_mode)))
+        posix_fadvise(fd, 0, 0, flags & FILE_FLAG_RANDOM_ACCESS ? POSIX_FADV_RANDOM : POSIX_FADV_SEQUENTIAL);
     /* CREATE_ALWAYS and OPEN_ALWAYS report ERROR_ALREADY_EXISTS on success when the file was there */
     aw_set_last_error((disp == 2 || disp == 4) && existed ? ERR_ALREADY_EXISTS : 0);
     aw_object *o = aw_object_new(H_FILE);
@@ -268,10 +287,12 @@ API(kernel32, HANDLE, CreateFileW, (const WCHAR *name, DWORD access, DWORD share
     if (aw_pipe_name(w)) { /* \\.\pipe\NAME connects to a named pipe (k32_pipe.c) */
         HANDLE ph = aw_pipe_open(w, access, disp);
         free(w);
+        file_set_inherit(ph, sa_inherit(sa));
         return ph;
     }
     HANDLE h = open_file(w, access, disp, flags);
     free(w);
+    file_set_inherit(h, sa_inherit(sa));
     return h;
 }
 
@@ -279,15 +300,19 @@ API(kernel32, HANDLE, CreateFileA, (const char *name, DWORD access, DWORD share,
                                     HANDLE tmpl))
 {
     (void)share;
-    (void)sa;
     (void)tmpl;
     if (!name) {
         aw_set_last_error(ERR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-    if (aw_pipe_name(name))
-        return aw_pipe_open(name, access, disp);
-    return open_file(name, access, disp, flags);
+    if (aw_pipe_name(name)) {
+        HANDLE h = aw_pipe_open(name, access, disp);
+        file_set_inherit(h, sa_inherit(sa));
+        return h;
+    }
+    HANDLE h = open_file(name, access, disp, flags);
+    file_set_inherit(h, sa_inherit(sa));
+    return h;
 }
 
 /* CREATEFILE2_EXTENDED_PARAMETERS (x64): dwSize, dwFileAttributes, dwFileFlags, dwSecurityQosFlags,
@@ -336,6 +361,8 @@ API(kernel32, BOOL, ReadFile, (HANDLE h, void *buf, DWORD n, DWORD *nread, void 
     int fd = aw_handle_fd(h);
     if (fd < 0)
         return fail(ERR_INVALID_HANDLE), FALSE;
+    if (ov && lseek(fd, 0, SEEK_CUR) < 0) /* a pipe, socket or terminal: overlapped request */
+        return aw_fileov_io(h, aw_handle_get(h, H_FILE), 0, buf, n, nread, ov);
     ssize_t r;
     if (ov) {
         /* OVERLAPPED Offset/OffsetHigh; the call is synchronous. Pipes and sockets have no offset
@@ -798,6 +825,33 @@ API(kernel32, DWORD, SearchPathW, (const WCHAR *path, const WCHAR *file, const W
     return ret;
 }
 
+API(kernel32, DWORD, SearchPathA, (const char *path, const char *file, const char *ext, DWORD len, char *buf,
+                                   char **filepart))
+{
+    WCHAR *wp = path ? aw_u2w(path, -1) : NULL, *wf = file ? aw_u2w(file, -1) : NULL;
+    WCHAR *we = ext ? aw_u2w(ext, -1) : NULL;
+    WCHAR w[4096];
+    DWORD n = __aw_kernel32_SearchPathW(wp, wf, we, 4096, w, NULL);
+    free(wp);
+    free(wf);
+    free(we);
+    if (!n || n >= 4096)
+        return 0;
+    char *u = aw_w2u(w, -1);
+    DWORD need = u ? (DWORD)strlen(u) : 0;
+    if (!u || need >= len || !buf) {
+        free(u);
+        return need + 1;
+    }
+    memcpy(buf, u, need + 1);
+    free(u);
+    if (filepart) {
+        char *s = strrchr(buf, '\\');
+        *filepart = s ? s + 1 : buf;
+    }
+    return need;
+}
+
 /* %TEMP% as a Windows directory with a trailing backslash; created when missing. */
 API(kernel32, DWORD, GetTempPathW, (DWORD len, WCHAR *buf))
 {
@@ -935,7 +989,6 @@ static pthread_mutex_t views_lock = PTHREAD_MUTEX_INITIALIZER;
 
 API(kernel32, HANDLE, CreateFileMappingA, (HANDLE file, void *sa, DWORD protect, DWORD hi, DWORD lo, const char *name))
 {
-    (void)sa;
     (void)protect;
     (void)name;
     uint64_t size = ((uint64_t)hi << 32) | lo;
@@ -971,6 +1024,21 @@ API(kernel32, HANDLE, CreateFileMappingA, (HANDLE file, void *sa, DWORD protect,
     aw_obj_set_fd(o, fd);
     *aw_obj_ext(o) = (void *)(uintptr_t)size; /* size kept in the pointer slot, nothing to free */
     *aw_obj_image(o) = file != INVALID_HANDLE_VALUE && (protect & SEC_IMAGE);
+    *aw_obj_inherit(o) = sa_inherit(sa);
+    /* section handle access granted by the protection (Windows ignores MapView rights beyond this) */
+    DWORD base_prot = protect & 0xff;
+    DWORD grant = 1; /* SECTION_QUERY */
+    if (base_prot == 0x02)
+        grant |= 4;
+    else if (base_prot == 0x04)
+        grant |= 4 | 2;
+    else if (base_prot == 0x08 /* PAGE_WRITECOPY */)
+        grant |= 4 | 2;
+    else if (base_prot == 0x20 /* PAGE_EXECUTE_READ */)
+        grant |= 4 | 8;
+    else if (base_prot == 0x40 /* PAGE_EXECUTE_READWRITE */ || base_prot == 0x80 /* PAGE_EXECUTE_WRITECOPY */)
+        grant |= 4 | 2 | 8;
+    *aw_obj_access(o) = grant;
     HANDLE h = aw_handle_alloc(H_MAPPING, o);
     if (!h) {
         close(fd);
@@ -992,6 +1060,11 @@ static void *map_view(HANDLE h, DWORD access, DWORD off_hi, DWORD off_lo, SIZE_T
     aw_object *o = aw_handle_get(h, H_MAPPING);
     if (!o)
         return fail(ERR_INVALID_HANDLE), NULL;
+    DWORD grant = *aw_obj_access(o) ? *aw_obj_access(o) : 0x1f;
+    if (((access & 2 /* FILE_MAP_WRITE */) && !(grant & 2)) ||
+        ((access & 4 /* FILE_MAP_READ */) && !(grant & 4)) ||
+        ((access & 0x20 /* FILE_MAP_EXECUTE */) && !(grant & 8)))
+        return fail(ERR_ACCESS_DENIED), NULL;
     if (*aw_obj_image(o)) { /* the whole image, from offset 0 */
         if (off_hi || off_lo)
             return fail(ERR_INVALID_PARAMETER), NULL;
@@ -1051,7 +1124,10 @@ static void *map_view(HANDLE h, DWORD access, DWORD off_hi, DWORD off_lo, SIZE_T
 
 API(kernel32, void *, MapViewOfFile, (HANDLE h, DWORD access, DWORD off_hi, DWORD off_lo, SIZE_T bytes))
 {
-    return map_view(h, access, off_hi, off_lo, bytes, NULL);
+    void *r = map_view(h, access, off_hi, off_lo, bytes, NULL);
+    TRACE("MapViewOfFile(%p, access %#lx, bytes %zu) -> %p err %lu", (void *)h, (unsigned long)access,
+          (size_t)bytes, r, (unsigned long)aw_get_last_error());
+    return r;
 }
 
 API(kernel32, void *, MapViewOfFileEx, (HANDLE h, DWORD access, DWORD off_hi, DWORD off_lo, SIZE_T bytes, void *base))

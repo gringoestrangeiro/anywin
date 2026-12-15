@@ -163,12 +163,46 @@ static void drive_root(char letter, char *out, size_t n)
         out[--l] = 0;
 }
 
+/* name: the entry of dir whose name matches it ignoring case is copied over it; 0 if none.
+ * The first character and the length are compared before strcasecmp: a directory scan is what a
+ * new file costs (CreateFile of a name that does not exist yet looks for another case of it). */
+static int match_in_dir(const char *dir, char *name)
+{
+    DIR *d = opendir(dir);
+    if (!d)
+        return 0;
+    size_t len = strlen(name);
+    int c0 = tolower((unsigned char)name[0]);
+    int found = 0;
+    struct dirent *de;
+    while ((de = readdir(d)))
+        if (tolower((unsigned char)de->d_name[0]) == c0 && strlen(de->d_name) == len && !strcasecmp(de->d_name, name)) {
+            memcpy(name, de->d_name, len);
+            found = 1;
+            break;
+        }
+    closedir(d);
+    return found;
+}
+
 /* Resolve each path component case-insensitively if the exact one is absent. */
 static void fix_case(char *path)
 {
     struct stat st;
     if (!*path || lstat(path, &st) == 0)
         return;
+    /* the usual case: the directory is there as written and only the last component is missing or
+     * differs in case (a file about to be created): one search, no walk over the components */
+    char *last = strrchr(path, '/');
+    if (last && last > path && last[1]) {
+        *last = 0;
+        int dir_ok = stat(path, &st) == 0 && S_ISDIR(st.st_mode); /* every component exact */
+        if (dir_ok)
+            match_in_dir(path, last + 1);
+        *last = '/';
+        if (dir_ok)
+            return;
+    }
     char *p = path;
     if (*p == '/')
         p++;
@@ -190,20 +224,9 @@ static void fix_case(char *path)
                 *dirend = 0;
                 dir = path;
             }
-            DIR *d = opendir(dir);
+            int found = match_in_dir(dir, p);
             if (saved)
                 *dirend = saved;
-            int found = 0;
-            if (d) {
-                struct dirent *de;
-                while ((de = readdir(d)))
-                    if (!strcasecmp(de->d_name, p) && strlen(de->d_name) == strlen(p)) {
-                        memcpy(p, de->d_name, strlen(p));
-                        found = 1;
-                        break;
-                    }
-                closedir(d);
-            }
             if (!found) {
                 if (slash)
                     *slash = '/';

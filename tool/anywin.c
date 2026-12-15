@@ -205,6 +205,8 @@ static int ndllfiles, cdllfiles;
 static int saw_managed; /* discovery met a .NET assembly: the program runs managed code */
 static char **bundles;
 static int nbundles;
+static char **programs; /* --program: Windows programs the input runs with CreateProcess */
+static int nprograms;
 static int opt_no_dlls, opt_bundle_all;
 static uint64_t rtbase;
 
@@ -1892,6 +1894,37 @@ static void emit_table(FILE *o)
     }
 }
 
+/* --program: each child program is relinked on its own (it may be of the other word size) and the
+ * ELF is stored here; the runtime (k32_childimage.c) finds it by the PE file's size and hash. */
+static void emit_programs(FILE *o, char *const *elfs)
+{
+    const char *ptr = pe32 ? ".long" : ".quad";
+    fprintf(o, "\t.section .rodata\n\t.p2align 3\n\t.globl __aw_programs\n__aw_programs:\n");
+    for (int i = 0; i < nprograms; i++) {
+        FILE *f = fopen(programs[i], "rb");
+        if (!f)
+            die("--program %s: cannot read", programs[i]);
+        uint64_t hash = 0xcbf29ce484222325ull, size = 0; /* FNV-1a */
+        for (int c; (c = getc(f)) != EOF; size++)
+            hash = (hash ^ (uint8_t)c) * 0x100000001b3ull;
+        fclose(f);
+        struct stat st;
+        if (stat(elfs[i], &st))
+            die("--program %s: not relinked", programs[i]);
+        fprintf(o, "\t.quad 0x%llx, 0x%llx, 0x%llx\n", (unsigned long long)size, (unsigned long long)hash,
+                (unsigned long long)st.st_size);
+        fprintf(o, "\t%s .Lprog%d, .Lprogname%d\n", ptr, i, i);
+    }
+    fprintf(o, "\t.globl __aw_nprograms\n\t.p2align 2\n__aw_nprograms:\n\t.long %d\n", nprograms);
+    for (int i = 0; i < nprograms; i++) {
+        fprintf(o, ".Lprogname%d:\n\t.asciz ", i);
+        emit_quoted(o, base_of(programs[i]));
+        fprintf(o, "\n\t.p2align 4\n.Lprog%d:\n\t.incbin ", i);
+        emit_quoted(o, elfs[i]);
+        fprintf(o, "\n");
+    }
+}
+
 /* weak fallbacks for every system symbol the modules import, de-duplicated */
 /* --count-calls: thunk i = "incq counter i; jmp runtime function". Counters sit on their own
  * cache lines and are not atomic (approximate under contention, never a lock). The runtime
@@ -2075,6 +2108,8 @@ static void usage(void)
             "  --no-dlls       relink only the exe (no DLL discovery, no string scan)\n"
             "  --dll-path DIR  also search DIR for DLLs (repeatable)\n"
             "  --bundle FILE   embed FILE (a path, or a DLL name searched like imports) (repeatable)\n"
+            "  --program FILE  also relink the Windows program FILE into the output; CreateProcess of a\n"
+            "                  file with the same contents runs it (repeatable)\n"
             "  --bundle-all    embed every non-system *.dll and *.pyd in the exe's folder and its\n"
             "                  subfolders (for programs that LoadLibrary modules by computed path)\n"
             "  --static        always link a static ELF\n"
@@ -2121,6 +2156,9 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[i], "--bundle") && i + 1 < argc) {
             bundles = realloc(bundles, (nbundles + 1) * sizeof *bundles);
             bundles[nbundles++] = argv[++i];
+        } else if (!strcmp(argv[i], "--program") && i + 1 < argc) {
+            programs = realloc(programs, (nprograms + 1) * sizeof *programs);
+            programs[nprograms++] = argv[++i];
         } else if (!strcmp(argv[i], "-v"))
             verbose = 1;
         else if (argv[i][0] == '-')
@@ -2152,6 +2190,7 @@ int main(int argc, char **argv)
     /* the exe's machine picks the runtime: libanywin.o (x86-64) or libanywin32.o (x86) */
     int exe32 = pe_machine(in) == 0x14c;
     char rtbuf[2 * PATH_MAX];
+    int rt_given = rt != NULL;
     if (!rt) {
         snprintf(rtbuf, sizeof rtbuf, "%s/%s", self_dir(), exe32 ? "libanywin32.o" : "libanywin.o");
         rt = rtbuf;
@@ -2361,6 +2400,30 @@ int main(int argc, char **argv)
         fclose(f);
     }
 
+    char **progelfs = calloc(nprograms + 1, sizeof *progelfs);
+    for (int i = 0; i < nprograms; i++) {
+        progelfs[i] = fmtstr("%s/program%d", wd, i);
+        char self[PATH_MAX + 16];
+        snprintf(self, sizeof self, "%s/anywin", self_dir());
+        char *av[10];
+        int n = 0;
+        av[n++] = self;
+        av[n++] = programs[i];
+        av[n++] = "-o";
+        av[n++] = progelfs[i];
+        if (rt_given) { /* the same runtime build, for the child's machine */
+            av[n++] = "-r";
+            av[n++] = fmtstr("%s/%s", dir_of(rt), pe_machine(programs[i]) == 0x14c ? "libanywin32.o" : "libanywin.o");
+        }
+        if (link_dynamic == 0)
+            av[n++] = "--static";
+        if (verbose)
+            av[n++] = "-v";
+        av[n] = NULL;
+        if (run(av))
+            die("--program %s: relinking failed", programs[i]);
+    }
+
     FILE *o = fopen(asmf, "w");
     if (!o)
         die("cannot write %s", asmf);
@@ -2375,6 +2438,7 @@ int main(int argc, char **argv)
             pe32 ? ".long" : ".quad", (unsigned long long)(mods[0].base + mods[0].entry_rva));
     fprintf(o, "\t.globl __aw_image_subsystem\n__aw_image_subsystem:\n\t.long %d\n", mods[0].subsystem);
     emit_table(o);
+    emit_programs(o, progelfs);
     emit_call_counters(o);
     emit_stubs(o);
     fprintf(o, "\t.section .note.GNU-stack,\"\",@progbits\n");
@@ -2439,6 +2503,8 @@ int main(int argc, char **argv)
         unlink(obj);
         unlink(rtsan);
         unlink(renames);
+        for (int i = 0; i < nprograms; i++)
+            unlink(progelfs[i]);
         rmdir(wd);
     } else
         fprintf(stderr, "anywin: intermediate files kept in %s\n", wd);

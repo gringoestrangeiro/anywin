@@ -1,4 +1,4 @@
-/* UCRT wide-character integer conversions (_itow_s, _ltow_s, _i64tow_s, _ui64tow_s, _ultow_s) and the
+/* UCRT wide-character integer conversions (_itow, _itow_s, _ltow_s, _i64tow_s, _ui64tow_s, _ultow_s) and the
  * wide strerror (_wcserror), namespace msvcrt. Wide characters are UTF-16 (WCHAR).
  *
  * The secure conversions follow _itoa_s (msvcrt_crtint.c): the sign is written only for radix 10, the
@@ -51,6 +51,13 @@ API(msvcrt, int, _itow_s, (int value, WCHAR *buf, size_t size, int radix))
     int neg = radix == 10 && value < 0;
     uint32_t mag = neg ? 0u - (uint32_t)value : (uint32_t)value;
     return wconv(mag, neg, buf, size, radix);
+}
+
+/* the unbounded form: _itow_s with a buffer the caller vouches for */
+API(msvcrt, WCHAR *, _itow, (int value, WCHAR *buf, int radix))
+{
+    __aw_msvcrt__itow_s(value, buf, (size_t)-1, radix);
+    return buf;
 }
 
 /* long is 32 bits in the Windows ABI, on both architectures */

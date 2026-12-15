@@ -287,6 +287,12 @@ DWORD aw_get_last_error(void);
 #define SetLastErrorInt(e) aw_set_last_error(e)
 DWORD aw_errno_to_win(int e);
 DWORD aw_current_tid(void);
+/* per-thread values read inline on hot paths (start.c): the runtime is always linked into the
+ * executable, so the local-exec TLS model (a single %fs/%gs-relative access) is valid */
+#define AW_TLS_LE __attribute__((tls_model("local-exec")))
+#define AW_SERIAL_UNSET 0xFFFFFFFDu /* aw_tls_serial before the thread's first critical section */
+extern __thread DWORD aw_tls_tid AW_TLS_LE;    /* 0 until aw_current_tid() first runs */
+extern __thread DWORD aw_tls_serial AW_TLS_LE;
 
 /* strings */
 size_t aw_wcslen(const WCHAR *s);
@@ -315,6 +321,32 @@ typedef struct aw_font_face {
 } aw_font_face;
 int aw_font_faces(const aw_font_face **faces);
 
+/* raw font-file access for DirectWrite (font.c): a face from a Unix path, its metrics, cmap,
+ * advances and bbox in font units, sfnt tables and glyph contours (quadratic, font units). */
+typedef struct aw_ft_face aw_ft_face;
+typedef struct aw_ft_info {
+    int upem, ascent, descent, line_gap, cap_height, x_height;
+    int underline_pos, underline_thickness, strike_pos, strike_thickness;
+    int nglyphs;
+} aw_ft_info;
+typedef struct aw_ft_path_sink {
+    void *ctx;
+    void (*begin)(void *ctx, double x, double y);
+    void (*line)(void *ctx, double x, double y);
+    void (*quad)(void *ctx, double cx, double cy, double x, double y);
+    void (*end)(void *ctx);
+} aw_ft_path_sink;
+aw_ft_face *aw_ft_open(const char *unix_path);
+aw_ft_face *aw_ft_open_memory(const void *data, size_t len);
+void aw_ft_close(aw_ft_face *f);
+int aw_ft_info_get(aw_ft_face *f, aw_ft_info *out);
+uint32_t aw_ft_gid(aw_ft_face *f, uint32_t cp);
+uint32_t aw_ft_advance_units(aw_ft_face *f, uint32_t gid);
+int aw_ft_lsb_units(aw_ft_face *f, uint32_t gid);
+int aw_ft_bbox_units(aw_ft_face *f, uint32_t gid, int box[4]);
+int aw_ft_table(aw_ft_face *f, uint32_t tag, const uint8_t **data, uint32_t *size);
+int aw_ft_glyph_path(aw_ft_face *f, uint32_t gid, const aw_ft_path_sink *sink);
+
 /* kernel handles */
 enum {
     H_NONE, H_FILE, H_EVENT, H_MUTEX, H_SEM, H_THREAD, H_PROCESS, H_FIND, H_MAPPING, H_CONSOLE_IN, H_TIMER,
@@ -322,6 +354,7 @@ enum {
 };
 typedef struct aw_object aw_object;
 HANDLE aw_handle_alloc(int type, void *obj);
+HANDLE aw_handle_import(int type, int fd, DWORD access, int inherit, int image, uint64_t size); /* takes fd on success */
 void *aw_handle_get(HANDLE h, int type);
 aw_object *aw_handle_object(HANDLE h);
 int aw_handle_fd(HANDLE h);

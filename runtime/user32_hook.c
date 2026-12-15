@@ -293,7 +293,7 @@ typedef struct {
 static int ll_key(const aw_plat_event *ev, int injected, ULONG_PTR extra)
 {
     int down = ev->type == PEV_KEYDOWN;
-    int sys = (ev->mods & AW_MOD_ALT) || ev->vk == 0x79 /* VK_F10 */;
+    int sys = (ev->mods & AW_MOD_ALT) || ev->vk == 0x12 /* VK_MENU */ || ev->vk == 0x79 /* VK_F10 */;
     AW_KBDLLHOOKSTRUCT k;
     k.vk = (DWORD)ev->vk;
     k.scan = (DWORD)(ev->scancode & 0xFF);

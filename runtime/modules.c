@@ -794,6 +794,165 @@ API(kernel32, BOOL, GetModuleHandleExW, (DWORD flags, const WCHAR *name, HMODULE
     return ok;
 }
 
+/* ---- modules loaded as data -----------------------------------------------------------------
+ * A PE file that is only read: LoadLibraryEx with DONT_RESOLVE_DLL_REFERENCES or one of the data
+ * file flags, and LoadLibrary of an .exe, which Windows maps without running either. It is mapped
+ * as an image so that the resource functions work on it; none of its code runs. */
+#define DATA_FLAGS (0x01u /* DONT_RESOLVE_DLL_REFERENCES */ | 0x02u /* AS_DATAFILE */ | \
+                    0x20u /* AS_IMAGE_RESOURCE */ | 0x40u /* AS_DATAFILE_EXCLUSIVE */)
+static struct datamod {
+    uint8_t *base;
+    size_t len;
+} datamods[32];
+
+/* the file is a PE image; *dll says whether it is marked as a DLL */
+static int pe_file(const char *name, int *dll)
+{
+    char *u = aw_unix_path(name);
+    int fd = u ? open(u, O_RDONLY | O_CLOEXEC) : -1;
+    free(u);
+    if (fd < 0)
+        return -1;
+    uint8_t dos[0x40], coff[24];
+    uint32_t nt;
+    if (pread(fd, dos, sizeof dos, 0) == (ssize_t)sizeof dos && dos[0] == 'M' && dos[1] == 'Z') {
+        memcpy(&nt, dos + 0x3c, 4);
+        if (pread(fd, coff, sizeof coff, nt) == (ssize_t)sizeof coff && !memcmp(coff, "PE\0\0", 4)) {
+            if (dll)
+                *dll = (coff[23] & 0x20) != 0; /* IMAGE_FILE_DLL */
+            return fd;
+        }
+    }
+    close(fd);
+    return -1;
+}
+
+static HMODULE load_data(int fd, DWORD flags)
+{
+    size_t len = 0;
+    uint8_t *base = aw_image_data_view(fd, &len);
+    close(fd);
+    if (!base)
+        return NULL;
+    pthread_mutex_lock(&loader_lock);
+    int i = 0;
+    while (i < 32 && datamods[i].base)
+        i++;
+    if (i < 32) {
+        datamods[i].base = base;
+        datamods[i].len = len;
+    }
+    pthread_mutex_unlock(&loader_lock);
+    if (i == 32) {
+        munmap(base, len);
+        aw_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return NULL;
+    }
+    /* the low bits of the handle tell the two data file kinds apart, as on Windows */
+    return (HMODULE)(base + (flags & 0x20 ? 2 : flags & 0x42 ? 1 : 0));
+}
+
+static int free_data(const void *h)
+{
+    const uint8_t *base = (const uint8_t *)((uintptr_t)h & ~(uintptr_t)3);
+    int found = 0;
+    pthread_mutex_lock(&loader_lock);
+    for (int i = 0; i < 32 && !found && base; i++)
+        if (datamods[i].base == base) {
+            munmap(datamods[i].base, datamods[i].len);
+            datamods[i].base = NULL;
+            found = 1;
+        }
+    pthread_mutex_unlock(&loader_lock);
+    return found;
+}
+
+const uint8_t *aw_resource_image(const void *h)
+{
+    const void *base = (const void *)((uintptr_t)h & ~(uintptr_t)3);
+    int i = base ? aw_mod_find_handle(base) : 0;
+    if (i >= 0)
+        return (const uint8_t *)(uintptr_t)aw_mod_get(i)->base;
+    for (int k = 0; k < 32; k++)
+        if (datamods[k].base == base)
+            return base;
+    return NULL;
+}
+
+const uint8_t *aw_resource_dir(const uint8_t *image, const uint8_t **end)
+{
+    uint32_t nt, ndirs, rva, size;
+    uint16_t magic;
+    memcpy(&nt, image + 0x3c, 4);
+    const uint8_t *opt = image + nt + 24;
+    memcpy(&magic, opt, 2);
+    const uint8_t *count = opt + (magic == 0x20b ? 108 : 92); /* NumberOfRvaAndSizes, then the directories */
+    memcpy(&ndirs, count, 4);
+    if (ndirs < 3)
+        return NULL;
+    memcpy(&rva, count + 4 + 2 * 8, 4); /* data directory 2: resources */
+    memcpy(&size, count + 4 + 2 * 8 + 4, 4);
+    if (!rva)
+        return NULL;
+    *end = image + rva + size;
+    return image + rva;
+}
+
+/* A LoadLibrary of a DLL that exists as a file but is not in this program: typically one the
+ * program wrote out of its own data, which the relinker cannot see. Say so (once per name), and
+ * with ANYWIN_SAVE_MODULES=dir keep a copy there for `anywin --bundle`, since such a file is
+ * often deleted again. The runtime never loads the file itself: there is no runtime loader. */
+static int report_unbundled(const char *name, const char *api, const char *option)
+{
+    static char seen[8][256];
+    static int nseen;
+    char *u = aw_unix_path(name);
+    FILE *in = u ? fopen(u, "rb") : NULL;
+    free(u);
+    char magic[2];
+    if (!in)
+        return 0;
+    if (fread(magic, 1, 2, in) != 2 || magic[0] != 'M' || magic[1] != 'Z') {
+        fclose(in);
+        return 0;
+    }
+    const char *base = base_of(name);
+    for (int i = 0; i < nseen; i++)
+        if (!strcasecmp(seen[i], base)) {
+            fclose(in);
+            return 1;
+        }
+    if (nseen < 8)
+        snprintf(seen[nseen++], sizeof seen[0], "%s", base);
+    const char *dir = getenv("ANYWIN_SAVE_MODULES");
+    char out[4096];
+    int saved = 0;
+    if (dir && *dir && snprintf(out, sizeof out, "%s/%s", dir, base) < (int)sizeof out) {
+        FILE *f = fopen(out, "wb");
+        if (f) {
+            char buf[65536];
+            size_t n;
+            rewind(in);
+            saved = 1;
+            while ((n = fread(buf, 1, sizeof buf, in)) > 0)
+                if (fwrite(buf, 1, n, f) != n)
+                    saved = 0;
+            if (fclose(f) || ferror(in))
+                saved = 0;
+        }
+    }
+    fclose(in);
+    if (saved)
+        aw_log("%s: %s is not built into this program; saved a copy as %s, relink with %s %s", api, name, out,
+               option, out);
+    else
+        aw_log("%s: %s is not built into this program; relink with %s (ANYWIN_SAVE_MODULES=dir saves a copy)", api,
+               name, option);
+    return 1;
+}
+
+int aw_report_unbundled_program(const char *path) { return report_unbundled(path, "CreateProcess", "--program"); }
+
 API(kernel32, HMODULE, LoadLibraryA, (const char *name))
 {
     if (!name || !*name) {
@@ -806,9 +965,16 @@ API(kernel32, HMODULE, LoadLibraryA, (const char *name))
     HMODULE h = aw_fake_load(name);
     if (h)
         return h;
-    aw_set_last_error(ERR_MOD_NOT_FOUND);
+    int dll = 1, fd = pe_file(name, &dll);
+    if (fd >= 0) {
+        if (!dll)
+            return load_data(fd, 0);
+        close(fd);
+    }
     if (aw_strict() || aw_debug)
         aw_log("LoadLibrary: module not found: %s", name);
+    report_unbundled(name, "LoadLibrary", "--bundle");
+    aw_set_last_error(ERR_MOD_NOT_FOUND);
     return NULL;
 }
 API(kernel32, HMODULE, LoadLibraryW, (const WCHAR *name))
@@ -822,19 +988,24 @@ API(kernel32, HMODULE, LoadLibraryW, (const WCHAR *name))
     free(n);
     return h;
 }
-/* the flags (DONT_RESOLVE_DLL_REFERENCES, AS_DATAFILE) are not honored: the module is loaded
- * and attached like LoadLibrary */
+/* a module that is in the program is loaded and attached like LoadLibrary whatever the flags say;
+ * a file that is not, asked for as data, is mapped as data */
 API(kernel32, HMODULE, LoadLibraryExA, (const char *name, HANDLE file, DWORD flags))
 {
     (void)file;
-    (void)flags;
+    if (name && *name && (flags & DATA_FLAGS) && aw_mod_find_name(name) < 0) {
+        int fd = pe_file(name, NULL);
+        if (fd >= 0)
+            return load_data(fd, flags);
+    }
     return __aw_kernel32_LoadLibraryA(name);
 }
 API(kernel32, HMODULE, LoadLibraryExW, (const WCHAR *name, HANDLE file, DWORD flags))
 {
-    (void)file;
-    (void)flags;
-    return __aw_kernel32_LoadLibraryW(name);
+    char *n = name ? aw_w2u(name, -1) : NULL;
+    HMODULE h = __aw_kernel32_LoadLibraryExA(n, file, flags);
+    free(n);
+    return h;
 }
 
 API(kernel32, BOOL, FreeLibrary, (HMODULE h))
@@ -846,7 +1017,7 @@ API(kernel32, BOOL, FreeLibrary, (HMODULE h))
         pthread_mutex_unlock(&loader_lock);
         return TRUE;
     }
-    if (aw_fake_free(h) == 0)
+    if (aw_fake_free(h) == 0 || free_data(h))
         return TRUE;
     aw_set_last_error(ERR_MOD_NOT_FOUND);
     return FALSE;

@@ -15,6 +15,9 @@
 #define NC_COLOR_3DLIGHT 22
 #define NC_COLOR_3DHILIGHT 20
 
+extern BOOL WINAPI __aw_user32_IsMenu(HMENU menu); /* menu.c */
+extern BOOL WINAPI __aw_user32_DrawMenuBar(HWND hwnd); /* menu_bar.c */
+
 /* ------------------------------------------------------------------ hooks (menu.c / dialog.c override) */
 __attribute__((weak)) int aw_menubar_height(HWND hwnd, HMENU menu, int width)
 {
@@ -36,13 +39,55 @@ __attribute__((weak)) int aw_menu_is_valid(HMENU menu)
 }
 __attribute__((weak)) void aw_dialogs_register(void) {}
 __attribute__((weak)) void aw_menus_register(void) {}
+__attribute__((weak)) void aw_menubar_hover(HWND hwnd, HMENU menu, int x, int y)
+{
+    (void)hwnd; (void)menu; (void)x; (void)y;
+}
+
+/* SetMenu: child windows have no menu; the previous menu stays alive and belongs to the caller. */
+API(user32, BOOL, SetMenu, (HWND h, HMENU menu))
+{
+    aw_win *w = aw_win_from_hwnd(h);
+    if (!w) {
+        aw_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        return FALSE;
+    }
+    if (w->parent) {
+        aw_set_last_error(1436 /* ERROR_CHILD_WINDOW_MENU */);
+        return FALSE;
+    }
+    if (menu && !__aw_user32_IsMenu(menu)) {
+        aw_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */);
+        return FALSE;
+    }
+    w->menu = menu;
+    return __aw_user32_DrawMenuBar(h);
+}
+
+void aw_menubar_redraw(HWND h)
+{
+    aw_win *w = aw_win_from_hwnd(h);
+    if (w && !w->parent && w->menu)
+        aw_nc_paint(w);
+}
+
+void aw_menu_forget(HMENU menu)
+{
+    for (int i = 0; i < aw_win_limit; i++) {
+        aw_win *w = aw_win_slot(i);
+        if (w->used && w->menu == menu)
+            w->menu = NULL;
+    }
+}
 
 /* ------------------------------------------------------------------ insets */
 int aw_menu_height(aw_win *w)
 {
     if (w->parent || !w->menu || !aw_menu_is_valid(w->menu))
         return 0;
-    return aw_menubar_height(w->hwnd, w->menu, w->rect.right - w->rect.left);
+    int l, t, r, b; /* the bar lies inside the border */
+    aw_style_insets(w->style, w->exstyle, 0, &l, &t, &r, &b);
+    return aw_menubar_height(w->hwnd, w->menu, w->rect.right - w->rect.left - l - r);
 }
 
 /* Recomputes the client rect (relative to the window origin) from the current rect and styles. */
@@ -125,7 +170,7 @@ void aw_nc_paint(aw_win *w)
     rgn_subtract_rect(&vis, &cr);
     aw_surface *s = top->surf;
 
-    if (!w->parent && w->menu) {
+    if (aw_menu_height(w) > 0) {
         RECT bar = {0, 0, w->rect.right - w->rect.left, w->client.top};
         if (bar.bottom > 0) {
             RECT sbar = {wr.left, wr.top, wr.left + bar.right, wr.top + bar.bottom};

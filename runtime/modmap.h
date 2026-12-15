@@ -72,7 +72,7 @@ static const aw_ordinal_entry aw_ordinals[] = {
     {"oleaut32", 16, "SafeArrayDestroy"}, {"oleaut32", 17, "SafeArrayGetDim"},
     {"oleaut32", 19, "SafeArrayGetUBound"}, {"oleaut32", 20, "SafeArrayGetLBound"},
     {"oleaut32", 23, "SafeArrayAccessData"}, {"oleaut32", 24, "SafeArrayUnaccessData"},
-    {"oleaut32", 26, "SafeArrayPutElement"}, {"oleaut32", 148, "SafeArrayPtrOfIndex"},
+    {"oleaut32", 26, "SafeArrayPutElement"}, {"oleaut32", 28, "DispGetParam"}, {"oleaut32", 148, "SafeArrayPtrOfIndex"},
     {"oleaut32", 161, "LoadTypeLib"}, {"oleaut32", 162, "LoadRegTypeLib"},
     {"oleaut32", 277, "VarUI4FromStr"}, {"oleaut32", 411, "SafeArrayCreateVector"},
     {"ws2_32", 53, "getprotobyname"}, {"ws2_32", 54, "getprotobynumber"}, {"ws2_32", 55, "getservbyname"},

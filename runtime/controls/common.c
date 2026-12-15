@@ -450,4 +450,6 @@ void aw_controls_register(void)
     reg_class("SysHeader32", aw_header_proc, 0, 1);
     reg_class("SysTreeView32", aw_treeview_proc, 0, 1);
     reg_class("SysTabControl32", aw_tab_proc, CS_HREDRAW | CS_VREDRAW, 1);
+    reg_class("ToolbarWindow32", aw_toolbar_proc, CS_HREDRAW | CS_VREDRAW, 1);
+    reg_class("msctls_statusbar32", aw_statusbar_proc, CS_HREDRAW | CS_VREDRAW, 1);
 }

@@ -1,5 +1,6 @@
 /* anywin runtime - shlwapi path helpers: PathCanonicalizeW / A (and, below, PathFindFileName,
- * PathRemoveFileSpec, PathFileExists, StrStr, PathIsURL and SHDeleteKey).
+ * PathRemoveFileSpec, PathFileExists, StrStr, PathIsURL, SHDeleteKey, PathAddBackslash,
+ * PathQuoteSpaces and PathCompactPath).
  *
  * Pure string work on Windows-style paths, as on Windows: '/' becomes '\', "." and empty
  * components disappear, ".." removes the component before it (and is dropped at a root, which it
@@ -325,4 +326,141 @@ API(shlwapi, BOOL, PathFileExistsW, (const WCHAR *path))
 API(shlwapi, BOOL, PathFileExistsA, (const char *path))
 {
     return path && __aw_kernel32_GetFileAttributesA(path) != 0xFFFFFFFFu;
+}
+
+/* ---- PathAddBackslash / PathQuoteSpaces ---------------------------------------------------
+ * Both work in place on a MAX_PATH buffer and leave the string alone when the result would not fit.
+ * PathAddBackslash returns the new terminator (NULL when it does not fit); an empty path stays empty. */
+#define PATH_ADD_BACKSLASH(T, path)                                                                       \
+    do {                                                                                              \
+        if (!(path))                                                                                  \
+            return NULL;                                                                              \
+        size_t n = 0;                                                                                 \
+        while (n < MAX_PATH && (path)[n])                                                             \
+            n++;                                                                                      \
+        if (n >= MAX_PATH)                                                                            \
+            return NULL;                                                                              \
+        if (n && (path)[n - 1] != '\\') {                                                             \
+            if (n + 2 > MAX_PATH)                                                                     \
+                return NULL;                                                                          \
+            (path)[n++] = '\\';                                                                       \
+            (path)[n] = 0;                                                                            \
+        }                                                                                             \
+        return (path) + n;                                                                            \
+    } while (0)
+
+API(shlwapi, WCHAR *, PathAddBackslashW, (WCHAR *path)) { PATH_ADD_BACKSLASH(WCHAR, path); }
+API(shlwapi, char *, PathAddBackslashA, (char *path)) { PATH_ADD_BACKSLASH(char, path); }
+
+#define PATH_QUOTE_SPACES(T, path)                                                                        \
+    do {                                                                                              \
+        if (!(path))                                                                                  \
+            return FALSE;                                                                             \
+        size_t n = 0;                                                                                 \
+        int space = 0;                                                                                \
+        for (; n < MAX_PATH && (path)[n]; n++)                                                        \
+            space |= (path)[n] == ' ';                                                                \
+        if (!space || n + 3 > MAX_PATH)                                                               \
+            return FALSE;                                                                             \
+        memmove((path) + 1, (path), n * sizeof(T));                                                   \
+        (path)[0] = '"';                                                                              \
+        (path)[n + 1] = '"';                                                                          \
+        (path)[n + 2] = 0;                                                                            \
+        return TRUE;                                                                                  \
+    } while (0)
+
+API(shlwapi, BOOL, PathQuoteSpacesW, (WCHAR *path)) { PATH_QUOTE_SPACES(WCHAR, path); }
+API(shlwapi, BOOL, PathQuoteSpacesA, (char *path)) { PATH_QUOTE_SPACES(char, path); }
+
+/* ---- PathCompactPath ----------------------------------------------------------------------
+ * Shortens a path to dx pixels in the DC's font (the default font for a NULL DC) by replacing the end
+ * of the directory part with "...", keeping the last component and the separator before it. When
+ * "...\name" is still too wide the name is cut too and the result is FALSE. */
+extern HDC WINAPI __aw_gdi32_CreateCompatibleDC(HDC hdc);
+extern BOOL WINAPI __aw_gdi32_DeleteDC(HDC hdc);
+extern BOOL WINAPI __aw_gdi32_GetTextExtentPoint32W(HDC hdc, LPCWSTR s, int c, SIZE *sz);
+
+static int text_fits(HDC hdc, const WCHAR *s, size_t n, UINT dx)
+{
+    SIZE sz = {0, 0};
+    return __aw_gdi32_GetTextExtentPoint32W(hdc, s, (int)n, &sz) && (UINT)sz.cx <= dx;
+}
+
+/* head (cut at a character boundary) + "..." + tail into out; the length, 0 if over MAX_PATH */
+static size_t join_dots(WCHAR *out, const WCHAR *head, size_t nh, const WCHAR *tail, size_t nt)
+{
+    if (nh && head[nh - 1] >= 0xD800 && head[nh - 1] < 0xDC00) /* not half a surrogate pair */
+        nh--;
+    if (nh + 3 + nt >= MAX_PATH)
+        return 0;
+    memcpy(out, head, nh * sizeof(WCHAR));
+    out[nh] = out[nh + 1] = out[nh + 2] = '.';
+    memcpy(out + nh + 3, tail, nt * sizeof(WCHAR));
+    out[nh + 3 + nt] = 0;
+    return nh + 3 + nt;
+}
+
+static BOOL compact_path(HDC hdc, WCHAR *path, UINT dx)
+{
+    size_t n = aw_wcslen(path);
+    if (n >= MAX_PATH)
+        return FALSE;
+    SIZE sz;
+    if (!__aw_gdi32_GetTextExtentPoint32W(hdc, path, (int)n, &sz))
+        return FALSE;
+    if ((UINT)sz.cx <= dx)
+        return TRUE;
+    const WCHAR *name = __aw_shlwapi_PathFindFileNameW(path);
+    if (name > path && (name[-1] == '\\' || name[-1] == '/'))
+        name--;
+    size_t dir = (size_t)(name - path), nn = n - dir, len;
+    WCHAR out[MAX_PATH];
+    for (size_t keep = dir; keep-- > 0;) {
+        len = join_dots(out, path, keep, name, nn);
+        if (len && text_fits(hdc, out, len, dx)) {
+            memcpy(path, out, (len + 1) * sizeof(WCHAR));
+            return TRUE;
+        }
+    }
+    /* the last component alone is too wide: "...\na..." (or "na..." without a directory) */
+    size_t skip = dir && (*name == '\\' || *name == '/') ? 1 : 0;
+    size_t pre = dir ? join_dots(out, path, 0, name, skip) : 0;
+    for (size_t keep = nn - skip;; keep--) {
+        WCHAR cut[MAX_PATH];
+        len = join_dots(cut, name + skip, keep, name, 0);
+        if (len && pre + len < MAX_PATH) {
+            memcpy(out + pre, cut, (len + 1) * sizeof(WCHAR));
+            if (!keep || text_fits(hdc, out, pre + len, dx)) {
+                memcpy(path, out, (pre + len + 1) * sizeof(WCHAR));
+                return FALSE;
+            }
+        }
+        if (!keep)
+            return FALSE;
+    }
+}
+
+API(shlwapi, BOOL, PathCompactPathW, (HDC hdc, WCHAR *path, UINT dx))
+{
+    if (!path)
+        return FALSE;
+    HDC own = hdc ? NULL : __aw_gdi32_CreateCompatibleDC(NULL);
+    BOOL ok = compact_path(hdc ? hdc : own, path, dx);
+    if (own)
+        __aw_gdi32_DeleteDC(own);
+    return ok;
+}
+
+API(shlwapi, BOOL, PathCompactPathA, (HDC hdc, char *path, UINT dx))
+{
+    if (!path || strlen(path) >= MAX_PATH)
+        return FALSE;
+    WCHAR w[MAX_PATH];
+    w[aw_u2w_buf(path, -1, w, MAX_PATH - 1)] = 0;
+    WCHAR before[MAX_PATH];
+    memcpy(before, w, sizeof w);
+    BOOL ok = __aw_shlwapi_PathCompactPathW(hdc, w, dx);
+    if (memcmp(before, w, (aw_wcslen(w) + 1) * sizeof(WCHAR)) && aw_w2u_buf(w, -1, NULL, 0) < MAX_PATH)
+        aw_w2u_term(w, -1, path, MAX_PATH);
+    return ok;
 }

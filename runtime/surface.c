@@ -58,6 +58,11 @@ void surface_free(aw_surface *s)
     if (s->owns_px)
         free(s->px);
     free(s->mem);
+    if (s->copy) {
+        free(s->copy->bits);
+        free(s->copy->seen);
+        free(s->copy);
+    }
     free(s);
 }
 
@@ -104,6 +109,43 @@ void surface_resize(aw_surface *s, int w, int h)
     }
 }
 
+static size_t copy_row(const aw_surface *s, int y)
+{
+    return (size_t)(s->copy->top_down ? y : s->h - 1 - y) * (size_t)s->copy->stride;
+}
+
+void surface_copy_in(aw_surface *s)
+{
+    aw_surface_copy *c = s->copy;
+    if (!c || !memcmp(c->bits, c->seen, (size_t)c->stride * (size_t)s->h))
+        return;
+    for (int y = 0; y < s->h; y++) {
+        size_t at = copy_row(s, y);
+        if (!memcmp(c->bits + at, c->seen + at, (size_t)c->stride))
+            continue;
+        const uint8_t *b = c->bits + at;
+        uint32_t *px = surface_row(s, y);
+        for (int x = 0; x < s->w; x++, b += 3)
+            px[x] = b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16);
+        memcpy(c->seen + at, c->bits + at, (size_t)c->stride);
+    }
+}
+
+static void copy_out(aw_surface *s, const RECT *r)
+{
+    aw_surface_copy *c = s->copy;
+    for (int y = r->top; y < r->bottom; y++) {
+        size_t at = copy_row(s, y) + (size_t)r->left * 3;
+        const uint32_t *px = surface_row(s, y);
+        uint8_t *b = c->bits + at, *o = c->seen + at;
+        for (int x = r->left; x < r->right; x++, b += 3, o += 3) {
+            b[0] = o[0] = (uint8_t)px[x];
+            b[1] = o[1] = (uint8_t)(px[x] >> 8);
+            b[2] = o[2] = (uint8_t)(px[x] >> 16);
+        }
+    }
+}
+
 void surface_mark_dirty(aw_surface *s, const RECT *r)
 {
     if (!s || !r)
@@ -119,5 +161,7 @@ void surface_mark_dirty(aw_surface *s, const RECT *r)
         c.bottom = s->h;
     if (c.left >= c.right || c.top >= c.bottom)
         return;
+    if (s->copy)
+        copy_out(s, &c);
     dirty_union(s, &c);
 }

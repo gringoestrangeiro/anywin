@@ -1,7 +1,7 @@
 /* kernel32 overlapped named pipes: ConnectNamedPipe with an OVERLAPPED (pending, already connected),
- * CancelIoEx of a pending connect, DisconnectNamedPipe and a second connect, and the completion
- * of a pending connect through an I/O completion port. Built and run by tests/k32_pipe_overlapped.sh;
- * prints "done fails=N". */
+ * CancelIoEx of a pending connect/read, DisconnectNamedPipe and a second connect, overlapped
+ * ReadFile/WriteFile completion through hEvent and an I/O completion port. Built and run by
+ * tests/k32_pipe_overlapped.sh; prints "done fails=N". */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <stdio.h>
@@ -218,6 +218,195 @@ static void case_iocp(void)
     CloseHandle(srv);
 }
 
+/* 6: a synchronous ConnectNamedPipe (lpOverlapped NULL) whose client connected before the call
+ * returns FALSE/ERROR_PIPE_CONNECTED, not success; the connection is usable afterwards */
+static void case_sync_client_first(void)
+{
+    char name[96];
+    pipe_name(name, sizeof name);
+    HANDLE srv = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT,
+                                  1, 4096, 4096, 0, NULL);
+    check(srv != INVALID_HANDLE_VALUE, "6: CreateNamedPipeA(blocking)");
+    if (srv == INVALID_HANDLE_VALUE)
+        return;
+    HANDLE cli = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    check(cli != INVALID_HANDLE_VALUE, "6: client CreateFileA connects first");
+    SetLastError(0);
+    BOOL r = ConnectNamedPipe(srv, NULL);
+    check(!r && GetLastError() == ERR_PIPE_CONNECTED,
+          "6: ConnectNamedPipe with client waiting: FALSE, ERROR_PIPE_CONNECTED");
+    if (cli != INVALID_HANDLE_VALUE)
+        exchange("6 sync", srv, cli);
+    if (cli != INVALID_HANDLE_VALUE)
+        CloseHandle(cli);
+    DisconnectNamedPipe(srv);
+    CloseHandle(srv);
+}
+
+/* connect an overlapped server/client pair, used by the stream read/write cases */
+static int connected_pair(const char *tag, HANDLE *srv_out, HANDLE *cli_out)
+{
+    char name[96], what[128];
+    pipe_name(name, sizeof name);
+    HANDLE srv = overlapped_server(name);
+    snprintf(what, sizeof what, "%s: CreateNamedPipeA(FILE_FLAG_OVERLAPPED)", tag);
+    check(srv != INVALID_HANDLE_VALUE, what);
+    if (srv == INVALID_HANDLE_VALUE)
+        return 0;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    SetLastError(0);
+    BOOL r = ConnectNamedPipe(srv, &ov);
+    if (r || GetLastError() != ERR_IO_PENDING) {
+        snprintf(what, sizeof what, "%s: ConnectNamedPipe pending", tag);
+        check(0, what);
+        CloseHandle(ov.hEvent);
+        CloseHandle(srv);
+        return 0;
+    }
+    HANDLE cli = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    snprintf(what, sizeof what, "%s: client CreateFileA connects", tag);
+    check(cli != INVALID_HANDLE_VALUE, what);
+    if (cli == INVALID_HANDLE_VALUE) {
+        CloseHandle(ov.hEvent);
+        CloseHandle(srv);
+        return 0;
+    }
+    DWORD n = 0;
+    check(WaitForSingleObject(ov.hEvent, WAIT_MS) == WAIT_OBJECT_0 &&
+              GetOverlappedResult(srv, &ov, &n, FALSE),
+          "connected pair: connect completes");
+    CloseHandle(ov.hEvent);
+    *srv_out = srv;
+    *cli_out = cli;
+    return 1;
+}
+
+/* 7: an overlapped ReadFile on a pipe with nothing to read stays pending until the client
+ * writes, then transfers the data and signals hEvent */
+static void case_overlapped_read(void)
+{
+    HANDLE srv, cli;
+    if (!connected_pair("7", &srv, &cli))
+        return;
+    char buf[64];
+    memset(buf, 0, sizeof buf);
+    OVERLAPPED rov;
+    memset(&rov, 0, sizeof rov);
+    rov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    DWORD got = 0;
+    SetLastError(0);
+    BOOL r = ReadFile(srv, buf, sizeof buf, &got, &rov);
+    check(!r && GetLastError() == ERR_IO_PENDING, "7: overlapped ReadFile with no data: FALSE, ERROR_IO_PENDING");
+    static const char msg[] = "pending-read";
+    DWORD wn = 0;
+    check(WriteFile(cli, msg, sizeof msg, &wn, NULL) && wn == sizeof msg, "7: client writes the message");
+    check(WaitForSingleObject(rov.hEvent, WAIT_MS) == WAIT_OBJECT_0, "7: read completes and signals hEvent");
+    r = GetOverlappedResult(srv, &rov, &got, FALSE);
+    check(r && got == sizeof msg && !memcmp(buf, msg, sizeof msg), "7: GetOverlappedResult returns the bytes");
+    check(rov.Internal == 0 && rov.InternalHigh == sizeof msg, "7: OVERLAPPED status and byte count");
+    CloseHandle(rov.hEvent);
+    CloseHandle(cli);
+    DisconnectNamedPipe(srv);
+    CloseHandle(srv);
+}
+
+/* 8: CancelIoEx cancels a pending overlapped ReadFile with ERROR_OPERATION_ABORTED */
+static void case_cancel_read(void)
+{
+    HANDLE srv, cli;
+    if (!connected_pair("8", &srv, &cli))
+        return;
+    char buf[32];
+    OVERLAPPED rov;
+    memset(&rov, 0, sizeof rov);
+    rov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    DWORD got = 0;
+    SetLastError(0);
+    BOOL r = ReadFile(srv, buf, sizeof buf, &got, &rov);
+    check(!r && GetLastError() == ERR_IO_PENDING, "8: overlapped ReadFile pending before the cancel");
+    check(CancelIoEx(srv, &rov), "8: CancelIoEx of the pending read");
+    SetLastError(0);
+    r = GetOverlappedResult(srv, &rov, &got, TRUE);
+    check(!r && GetLastError() == ERROR_OPERATION_ABORTED, "8: cancelled read: ERROR_OPERATION_ABORTED (995)");
+    check((DWORD)rov.Internal == 0xC0000120u, "8: OVERLAPPED Internal is STATUS_CANCELLED");
+    CloseHandle(rov.hEvent);
+    CloseHandle(cli);
+    DisconnectNamedPipe(srv);
+    CloseHandle(srv);
+}
+
+/* 9: an overlapped WriteFile on a pipe completes through the handle's completion port */
+static void case_iocp_write(void)
+{
+    static const ULONG_PTR key = 0x5252;
+    HANDLE srv, cli;
+    if (!connected_pair("9", &srv, &cli))
+        return;
+    HANDLE port = CreateIoCompletionPort(srv, NULL, key, 0);
+    check(port != NULL, "9: CreateIoCompletionPort associates the pipe for a write");
+    static const char msg[] = "overlapped-write";
+    OVERLAPPED wov;
+    memset(&wov, 0, sizeof wov);
+    DWORD wn = 0;
+    SetLastError(0);
+    BOOL r = WriteFile(srv, msg, sizeof msg, &wn, &wov);
+    check(!r && GetLastError() == ERR_IO_PENDING, "9: overlapped WriteFile returns ERROR_IO_PENDING");
+    DWORD bytes = 0;
+    ULONG_PTR got_key = 0;
+    OVERLAPPED *got_ov = NULL;
+    BOOL g = port ? GetQueuedCompletionStatus(port, &bytes, &got_key, &got_ov, WAIT_MS) : FALSE;
+    check(g && got_ov == &wov && got_key == key && bytes == sizeof msg,
+          "9: completion packet carries the write's OVERLAPPED, key and byte count");
+    check(GetOverlappedResult(srv, &wov, &wn, FALSE) && wn == sizeof msg, "9: write completes with all bytes");
+    char buf[64];
+    memset(buf, 0, sizeof buf);
+    DWORD rn = 0;
+    check(ReadFile(cli, buf, sizeof buf, &rn, NULL) && rn == sizeof msg && !memcmp(buf, msg, sizeof msg),
+          "9: client reads the written bytes");
+    if (port)
+        CloseHandle(port);
+    CloseHandle(cli);
+    DisconnectNamedPipe(srv);
+    CloseHandle(srv);
+}
+
+/* 10: an overlapped ReadFile completes through a completion port when the client writes */
+static void case_iocp_read(void)
+{
+    static const ULONG_PTR key = 0x5353;
+    HANDLE srv, cli;
+    if (!connected_pair("10", &srv, &cli))
+        return;
+    HANDLE port = CreateIoCompletionPort(srv, NULL, key, 0);
+    check(port != NULL, "10: CreateIoCompletionPort associates the pipe for a read");
+    char buf[64];
+    memset(buf, 0, sizeof buf);
+    OVERLAPPED rov;
+    memset(&rov, 0, sizeof rov);
+    DWORD got = 0;
+    SetLastError(0);
+    BOOL r = ReadFile(srv, buf, sizeof buf, &got, &rov);
+    check(!r && GetLastError() == ERR_IO_PENDING, "10: overlapped ReadFile pending on the port");
+    static const char msg[] = "port-read";
+    DWORD wn = 0;
+    check(WriteFile(cli, msg, sizeof msg, &wn, NULL) && wn == sizeof msg, "10: client writes");
+    DWORD bytes = 0;
+    ULONG_PTR got_key = 0;
+    OVERLAPPED *got_ov = NULL;
+    BOOL g = port ? GetQueuedCompletionStatus(port, &bytes, &got_key, &got_ov, WAIT_MS) : FALSE;
+    check(g && got_ov == &rov && got_key == key && bytes == sizeof msg,
+          "10: completion packet carries the read's OVERLAPPED, key and byte count");
+    check(GetOverlappedResult(srv, &rov, &got, FALSE) && got == sizeof msg && !memcmp(buf, msg, sizeof msg),
+          "10: read data matches the client's bytes");
+    if (port)
+        CloseHandle(port);
+    CloseHandle(cli);
+    DisconnectNamedPipe(srv);
+    CloseHandle(srv);
+}
+
 int main(void)
 {
     case_pending_then_client();
@@ -225,6 +414,11 @@ int main(void)
     case_cancel();
     case_reconnect();
     case_iocp();
+    case_sync_client_first();
+    case_overlapped_read();
+    case_cancel_read();
+    case_iocp_write();
+    case_iocp_read();
     printf("done fails=%d\n", fails);
     return fails ? 1 : 0;
 }

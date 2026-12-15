@@ -16,6 +16,14 @@ A DLL whose name the program builds at run time is invisible to the relinker: ad
 (a path, or a DLL name searched like an import). `--bundle-all` embeds every `*.dll`/`*.pyd` in the exe's
 folder tree, but stops at a file it cannot relink.
 
+A program that starts another Windows program it brought with it (a helper written to a temporary folder,
+say) needs it relinked too: `--program helper.exe`. Each such program is relinked on its own, as an ELF of
+its own word size, and that ELF is stored inside the output, which stays one file. `CreateProcess`
+recognizes the helper by its contents, whatever it is called and wherever it was written, copies the stored
+ELF into an anonymous file (`memfd_create`) and lets the kernel execute it; there is no PE loader at run
+time. Each helper adds a copy of the runtime to the output (about 4 MB). A Windows program that did not
+exist at relink time, such as one the program has just built, cannot be started.
+
 .NET assemblies (a CLR header with `COMIMAGE_FLAGS_ILONLY`, or `COMIMAGE_FLAGS_IL_LIBRARY` for ReadyToRun
 images) are never embedded: the CLR opens and maps them from disk itself, without `LoadLibrary`
 (`CreateFileMapping` with `SEC_IMAGE`, which maps the file as the Windows memory manager maps an image),

@@ -482,6 +482,112 @@ static void seed_fonts(struct hive *h)
     }
 }
 
+/* HARDWARE\DESCRIPTION\System\CentralProcessor\0: the processor's nominal clock (~MHz, a DWORD) and names. Programs
+ * read them at startup, and a program that finds no ~MHz may take the CPU for one under 2 GHz. The values come from the host's
+ * /proc/cpuinfo, read once per process: the clock is the "@ x.xxGHz" of the model name (the base frequency Windows
+ * reports), else the maximum cpufreq, else the current "cpu MHz". */
+#define CPU0_KEY "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"
+
+static DWORD host_mhz;
+static char host_name[256], host_vendor[64];
+static unsigned host_family, host_model, host_stepping;
+static int host_cpu_done;
+
+static void host_cpu_info(void)
+{
+    if (host_cpu_done)
+        return;
+    host_cpu_done = 1;
+    DWORD cur_mhz = 0;
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (f) {
+        char line[512];
+        int blocks = 0;
+        while (fgets(line, sizeof line, f)) {
+            char *colon = strchr(line, ':');
+            if (!colon)
+                continue;
+            size_t kl = (size_t)(colon - line);
+            while (kl && (line[kl - 1] == ' ' || line[kl - 1] == '\t'))
+                kl--;
+            char key[32];
+            if (kl >= sizeof key)
+                continue;
+            memcpy(key, line, kl);
+            key[kl] = 0;
+            if (!strcmp(key, "processor") && ++blocks > 1)
+                break; /* the first processor describes the package */
+            char *val = colon + 1;
+            while (*val == ' ' || *val == '\t')
+                val++;
+            val[strcspn(val, "\r\n")] = 0;
+            if (!strcmp(key, "model name"))
+                snprintf(host_name, sizeof host_name, "%s", val);
+            else if (!strcmp(key, "vendor_id"))
+                snprintf(host_vendor, sizeof host_vendor, "%s", val);
+            else if (!strcmp(key, "cpu family"))
+                host_family = (unsigned)strtoul(val, NULL, 10);
+            else if (!strcmp(key, "model"))
+                host_model = (unsigned)strtoul(val, NULL, 10);
+            else if (!strcmp(key, "stepping"))
+                host_stepping = (unsigned)strtoul(val, NULL, 10);
+            else if (!strcmp(key, "cpu MHz"))
+                cur_mhz = (DWORD)(strtod(val, NULL) + 0.5);
+        }
+        fclose(f);
+    }
+    char *at = strstr(host_name, "@ ");
+    if (at) {
+        char *end = NULL;
+        double v = strtod(at + 2, &end);
+        if (v > 0 && end && !strncasecmp(end, "GHz", 3))
+            host_mhz = (DWORD)(v * 1000 + 0.5);
+        else if (v > 0 && end && !strncasecmp(end, "MHz", 3))
+            host_mhz = (DWORD)(v + 0.5);
+    }
+    if (!host_mhz) {
+        unsigned long khz = 0;
+        FILE *m = fopen("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "r");
+        if (m) {
+            if (fscanf(m, "%lu", &khz) != 1)
+                khz = 0;
+            fclose(m);
+        }
+        host_mhz = khz ? (DWORD)(khz / 1000) : cur_mhz;
+    }
+}
+
+static void seed_cpu(struct hive *h)
+{
+    static const char *const keys[] = {"HARDWARE", "HARDWARE\\DESCRIPTION", "HARDWARE\\DESCRIPTION\\System",
+                                       "HARDWARE\\DESCRIPTION\\System\\CentralProcessor", CPU0_KEY};
+    seed_keys(h, keys, sizeof keys / sizeof *keys);
+    host_cpu_info();
+    if (host_mhz && val_find(h, CPU0_KEY, "~MHz") < 0) {
+        uint8_t *d = malloc(4);
+        memcpy(d, &host_mhz, 4);
+        val_put(h, CPU0_KEY, "~MHz", REG_DWORD, d, 4, 1);
+    }
+    /* Identifier as Windows writes it: "Intel64 Family 6 Model 140 Stepping 1" */
+#if defined(__x86_64__)
+    const char *arch = !strcmp(host_vendor, "AuthenticAMD") ? "AMD64" : "Intel64";
+#else
+    const char *arch = "x86";
+#endif
+    char ident[96];
+    snprintf(ident, sizeof ident, "%s Family %u Model %u Stepping %u", arch, host_family, host_model, host_stepping);
+    const struct {
+        const char *name, *text;
+    } strs[] = {{"Identifier", ident}, {"VendorIdentifier", host_vendor}, {"ProcessorNameString", host_name}};
+    for (size_t i = 0; i < sizeof strs / sizeof *strs; i++) {
+        if (!strs[i].text[0] || val_find(h, CPU0_KEY, strs[i].name) >= 0)
+            continue;
+        DWORD sz;
+        uint8_t *d = to_stored(REG_SZ, (const uint8_t *)strs[i].text, (DWORD)strlen(strs[i].text), &sz);
+        val_put(h, CPU0_KEY, strs[i].name, REG_SZ, d, sz, 1);
+    }
+}
+
 static void seed_hklm(struct hive *h)
 {
     static const char *const keys[] = {"Software", "Software\\Microsoft", "Software\\Microsoft\\Windows NT",
@@ -512,6 +618,7 @@ static void seed_hklm(struct hive *h)
         memcpy(d, &dwords[i].value, 4);
         val_put(h, cv, dwords[i].name, REG_DWORD, d, 4, 1);
     }
+    seed_cpu(h);
 }
 
 static void hive_load(struct hive *h, int root)
