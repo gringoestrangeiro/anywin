@@ -2430,7 +2430,10 @@ int main(int argc, char **argv)
         progelfs[i] = fmtstr("%s/program%d", wd, i);
         char self[PATH_MAX + 16];
         snprintf(self, sizeof self, "%s/anywin", self_dir());
-        char *av[10];
+        /* the child takes the DLL search path and the link mode of this relink, so the programs
+         * find the same DLLs and are linked the same way (--bundle and --steam name this exe's own
+         * files and are not passed on) */
+        char *av[16 + 2 * ndll_paths];
         int n = 0;
         av[n++] = self;
         av[n++] = programs[i];
@@ -2442,6 +2445,14 @@ int main(int argc, char **argv)
         }
         if (link_dynamic == 0)
             av[n++] = "--static";
+        else if (link_dynamic == 1)
+            av[n++] = "--dynamic";
+        if (opt_no_dlls)
+            av[n++] = "--no-dlls";
+        for (int j = 0; j < ndll_paths; j++) {
+            av[n++] = "--dll-path";
+            av[n++] = dll_paths[j];
+        }
         if (verbose)
             av[n++] = "-v";
         av[n] = NULL;

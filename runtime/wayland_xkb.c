@@ -55,8 +55,9 @@
 struct aw_xkb_type {
     char *name;
     int nmaps;
-    struct { uint32_t mods; uint8_t level; } map[AW_XKB_TYPE_MAPS];
+    struct { uint32_t mods; uint32_t preserve; uint8_t level; } map[AW_XKB_TYPE_MAPS];
     uint8_t max_level; /* 1-based count of levels this type addresses */
+    uint32_t mods_decl; /* the modifiers= line: part of the type's mask even when no entry names them */
 };
 
 struct aw_xkb_key {
@@ -259,8 +260,9 @@ static uint32_t keysym_from_name(const char *s, size_t n) {
         if (c < 0) lo = mid + 1;
         else hi = mid - 1;
     }
-    /* Unnamed keysyms appear in generated text as I<hex> (an offset into the Unicode range);
-     * "U####"/"U+####" spell out a Unicode code point directly. */
+    /* Unicode keysyms are spelled U<hex> in xkbcomp's output (U2033 is keysym 0x1002033, the code
+     * point plus 0x01000000, as libxkbcommon's xkb_keysym_from_name gives); unnamed keysyms appear
+     * as I<hex> with the same offset. */
     if (s[0] == 'I' || s[0] == 'U') {
         const char *hex = s + 1;
         size_t k = 1;
@@ -274,7 +276,7 @@ static uint32_t keysym_from_name(const char *s, size_t n) {
             buf[n - k] = 0;
             char *end;
             unsigned long v = strtoul(buf, &end, 16);
-            if (*end == 0) return s[0] == 'I' ? (uint32_t)(0x01000000u + v) : (uint32_t)v;
+            if (*end == 0) return (uint32_t)(0x01000000u + v);
         }
     }
     if (n > 2 && s[0] == '0' && s[1] == 'x') {
@@ -311,15 +313,20 @@ static void keymap_clear(struct aw_xkb_keymap *km) {
     for (int i = 0; i < km->ntypes; i++) free(km->types[i].name);
 }
 
-/* Consumes a statement that may contain braces, leaving the token after its closing brace. */
+/* Consumes a statement that may contain braces, leaving the token after its closing brace (or, for a
+ * statement without braces, the ';' that ends it).  A '}' met outside any brace of the statement is
+ * the enclosing block's end: it is left for the caller. */
 static void skip_statement(struct lex *l, struct tok *t) {
     int depth = 0;
     while (t->kind) {
         if (tok_is(t, '{')) depth++;
         else if (tok_is(t, '}')) {
-            depth--;
-            if (depth <= 0) return;
-        } else if (tok_is(t, ';') && depth <= 0) return;
+            if (depth == 0) return;
+            if (--depth == 0) {
+                lex_next(l, t);
+                return;
+            }
+        } else if (tok_is(t, ';') && depth == 0) return;
         lex_next(l, t);
     }
 }
@@ -444,9 +451,10 @@ static void parse_types_section(struct aw_xkb_keymap *km, struct lex *l, struct 
                     if (tok_word(t, "modifiers")) {
                         lex_next(l, t);
                         if (tok_is(t, '=')) lex_next(l, t);
-                        /* the type's own modifier set is implied by its map entries; this only
-                         * declares which modifiers the type looks at */
-                        parse_mods(l, t, km);
+                        /* the modifiers the type looks at: this line, plus those its map entries
+                         * name (state_level_for_mods) */
+                        uint32_t dm = parse_mods(l, t, km);
+                        if (ty) ty->mods_decl = dm;
                     } else if (tok_word(t, "map") || tok_word(t, "preserve")) {
                         int is_preserve = tok_word(t, "preserve");
                         lex_next(l, t);                     /* map */
@@ -455,12 +463,17 @@ static void parse_types_section(struct aw_xkb_keymap *km, struct lex *l, struct 
                         if (tok_is(t, ']')) lex_next(l, t);
                         if (tok_is(t, '=')) lex_next(l, t);
                         if (is_preserve) {
-                            parse_mods(l, t, km); /* preserved mods do not change the level */
+                            /* preserved mods do not change the level; they are not consumed */
+                            uint32_t pm = parse_mods(l, t, km);
+                            if (ty)
+                                for (int i = 0; i < ty->nmaps; i++)
+                                    if (ty->map[i].mods == mask) ty->map[i].preserve |= pm;
                         } else {
                             int level = t->kind ? parse_level_tok(t) : 0;
                             if (t->kind) lex_next(l, t);
                             if (ty && ty->nmaps < AW_XKB_TYPE_MAPS) {
                                 ty->map[ty->nmaps].mods = mask;
+                                ty->map[ty->nmaps].preserve = 0;
                                 ty->map[ty->nmaps].level = (uint8_t)level;
                                 ty->nmaps++;
                                 if (level + 1 > ty->max_level) ty->max_level = (uint8_t)(level + 1);
@@ -656,9 +669,15 @@ static void parse_symbols_section(struct aw_xkb_keymap *km, struct lex *l, struc
                 lex_next(l, t);
                 struct aw_xkb_key *k = key_by_name(km, namebuf);
                 if (tok_is(t, '{')) {
+                    /* a key the keycodes do not name (or name outside 8..255) still has a body to
+                     * consume: parse it into a scratch key, so the section goes on after it */
+                    struct aw_xkb_key scratch;
                     lex_next(l, t);
-                    if (k) parse_key_body(km, k, l, t);
-                    else skip_statement(l, t);
+                    if (!k) {
+                        memset(&scratch, 0, sizeof scratch);
+                        k = &scratch;
+                    }
+                    parse_key_body(km, k, l, t);
                 }
             }
         } else if (tok_word(t, "modifier_map") || tok_word(t, "indicator") ||
@@ -832,25 +851,26 @@ int aw_xkb_state_mod_name_is_active(void *state, const char *name, int type) {
 }
 /* The level a key is at right now: libxkbcommon's exact-match rule (see the top comment). */
 static int state_level_for_mods(const struct aw_xkb_state *st, const struct aw_xkb_key *k, int g,
-                                uint32_t *declared_out) {
+                                uint32_t *declared_out, uint32_t *consumed_out) {
     const struct aw_xkb_type *ty = &st->km->types[k->type[g] ? k->type[g] - 1 : 0];
     uint32_t mods = (st->dep | st->lat | st->lock) & M_REAL;
     /* the type only looks at the modifiers its map entries declare */
-    uint32_t declared = 0;
+    uint32_t declared = ty->mods_decl;
     for (int i = 0; i < ty->nmaps; i++) declared |= ty->map[i].mods;
     mods &= declared;
+    if (declared_out) *declared_out = declared;
     for (int i = 0; i < ty->nmaps; i++)
         if (ty->map[i].mods == mods) {
-            if (declared_out) *declared_out = declared;
+            /* the matched entry consumes the type's modifiers except its preserved ones */
+            if (consumed_out) *consumed_out = declared & ~ty->map[i].preserve;
             return ty->map[i].level;
         }
-    if (declared_out) *declared_out = declared;
+    if (consumed_out) *consumed_out = declared;
     return 0;
 }
 
 static int state_key_level(const struct aw_xkb_state *st, const struct aw_xkb_key *k, int g) {
-    uint32_t declared;
-    return state_level_for_mods(st, k, g, &declared);
+    return state_level_for_mods(st, k, g, NULL, NULL);
 }
 
 uint32_t aw_xkb_state_key_get_one_sym(void *state, uint32_t keycode) {
@@ -860,7 +880,7 @@ uint32_t aw_xkb_state_key_get_one_sym(void *state, uint32_t keycode) {
     if (!k->ngroups) return 0;
     uint32_t g = st->group % k->ngroups;
     uint32_t declared = 0;
-    int level = state_level_for_mods(st, k, (int)g, &declared);
+    int level = state_level_for_mods(st, k, (int)g, &declared, NULL);
     if (level >= AW_XKB_LEVELS) level = 0;
     uint32_t ks = k->sym[g][level];
     /* Caps Lock uppercases the symbol when the key's type does not consume Lock (xkbcommon's
@@ -886,7 +906,8 @@ static char keysym_to_control(char ch) {
 
 int aw_xkb_state_key_get_utf8(void *state, uint32_t keycode, char *buf, size_t size) {
     struct aw_xkb_state *st = state;
-    if (!st || !st->km || !buf || size < 2) {
+    /* the text is up to 4 bytes and a NUL: a smaller buffer gets nothing (not an overflow) */
+    if (!st || !st->km || !buf || size < 5) {
         if (buf && size) buf[0] = 0;
         return 0;
     }
@@ -895,8 +916,8 @@ int aw_xkb_state_key_get_utf8(void *state, uint32_t keycode, char *buf, size_t s
     const struct aw_xkb_key *k = &st->km->keys[keycode - AW_XKB_MIN_KC];
     if (!k->ngroups) return 0;
     uint32_t g = st->group % k->ngroups;
-    uint32_t declared = 0;
-    int level = state_level_for_mods(st, k, (int)g, &declared);
+    uint32_t declared = 0, consumed = 0;
+    int level = state_level_for_mods(st, k, (int)g, &declared, &consumed);
     if (level >= AW_XKB_LEVELS) level = 0;
     uint32_t ks = k->sym[g][level];
     uint32_t ctrl = M_CONTROL, caps = M_LOCK;
@@ -904,7 +925,7 @@ int aw_xkb_state_key_get_utf8(void *state, uint32_t keycode, char *buf, size_t s
     /* Ctrl: with Control active and not consumed by the key's type, libxkbcommon looks through
      * every layout for an ASCII symbol at that layout's current level, so Ctrl+Q is ^Q whatever
      * the active layout is (state.c get_one_sym_for_string). */
-    if ((mods & ctrl) && !(declared & ctrl) && (ks > 127 || !ks)) {
+    if ((mods & ctrl) && !(consumed & ctrl) && (ks > 127 || !ks)) {
         for (uint32_t gi = 0; gi < k->ngroups; gi++) {
             int gl = state_key_level(st, k, (int)gi);
             if (gl < AW_XKB_LEVELS) {
@@ -930,7 +951,7 @@ int aw_xkb_state_key_get_utf8(void *state, uint32_t keycode, char *buf, size_t s
     buf[n] = 0;
     /* a one-byte ASCII result becomes its control character when Ctrl is active (xkbcommon's
      * ControlFallback, on by default: Ctrl+<KP_Divide> is ^_, Ctrl+Q is ^Q whatever the layout) */
-    if (n == 1 && (unsigned char)buf[0] <= 127 && (mods & ctrl))
+    if (n == 1 && (unsigned char)buf[0] <= 127 && (mods & ctrl) && !(consumed & ctrl))
         buf[0] = keysym_to_control(buf[0]);
     return (int)strlen(buf);
 }
