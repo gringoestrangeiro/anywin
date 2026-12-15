@@ -491,7 +491,14 @@ static void dispatch_one(struct wl_display *d, const uint8_t *p, size_t size) {
     rd.fds = d->r_fds;
     rd.nfds = d->r_nfds;
     rd.fdpos = d->r_fdpos;
+    /* An event with no listener (its object was destroyed, or never had one) is decoded and dropped,
+     * but the descriptors it carries were sent with it: they are taken from the queue here and must be
+     * closed, or the next event that carries a descriptor would be handed this one. */
+    int delivered = proxy->listener != NULL;
+    int fd0 = rd.fdpos;
     proxy->iface->dispatch(proxy, opcode, &rd);
+    if (!delivered)
+        for (int i = fd0; i < rd.fdpos; i++) close(rd.fds[i]);
     d->r_fdpos = rd.fdpos;
 }
 
@@ -780,10 +787,19 @@ void wl_proxy_destroy(struct wl_proxy *p) {
     /* The id is not handed back for reuse: a request already in the outgoing buffer still names it,
      * and a compositor is free to answer until it has processed that request.  Client ids are 32
      * bits wide, so a program would have to create objects without pause for hours to run out. */
-    obj_detach(d, p);
     p->dead = 1;
     free(p->listener);
-    free(p);
+    p->listener = NULL;
+    p->user_data = NULL; /* what the owner attached is not reachable through a dead object */
+    if (is_server_id(p->id)) {
+        obj_detach(d, p);
+        free(p);
+        return;
+    }
+    /* A client object stays in the table, dead and without a listener, until the compositor's
+     * wl_display.delete_id acknowledges the destroy (display_delete_id frees it).  Events it sent
+     * before it saw the request still arrive, and a descriptor they carry must be taken from the
+     * stream in order; dropping the id here would leave that descriptor queued for the next event. */
 }
 
 /* Wait until the compositor has handled every request sent so far.  Unlike the bounded handshake in
