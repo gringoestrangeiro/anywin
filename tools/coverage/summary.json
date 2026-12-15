@@ -1,5 +1,5 @@
 {
- "generated": "2026-12-05T21:16:11Z",
+ "generated": "2026-12-15T12:26:20Z",
  "inventory": {
   "source": "Microsoft.Windows.SDK.Win32Metadata",
   "version": "71.0.45-preview",
@@ -10,40 +10,40 @@
   "functions": 18319
  },
  "win32_coverage": {
-  "implemented": 2255,
+  "implemented": 2388,
   "total": 18319,
-  "pct": 12.31
+  "pct": 13.04
  },
  "started_modules": {
-  "implemented": 2255,
-  "total": 9082,
-  "pct": 24.83
+  "implemented": 2388,
+  "total": 9083,
+  "pct": 26.29
  },
  "runtime": {
-  "exports": 3984,
-  "modules": 50,
-  "matched": 2255,
-  "outside_inventory": 1729
+  "exports": 4144,
+  "modules": 51,
+  "matched": 2388,
+  "outside_inventory": 1756
  },
  "sample_imports": {
-  "covered": 2389,
-  "total": 2389,
+  "covered": 2534,
+  "total": 2534,
   "pct": 100.0
  },
- "sample_programs": 160,
+ "sample_programs": 198,
  "module_rows": [
   {
    "module": "kernel32",
    "apis": 1585,
-   "implemented": 638,
-   "pct": 40.25,
+   "implemented": 663,
+   "pct": 41.83,
    "started": true
   },
   {
    "module": "user32",
    "apis": 780,
-   "implemented": 415,
-   "pct": 53.21,
+   "implemented": 436,
+   "pct": 55.9,
    "started": true
   },
   {
@@ -56,22 +56,22 @@
   {
    "module": "gdi32",
    "apis": 431,
-   "implemented": 136,
-   "pct": 31.55,
+   "implemented": 154,
+   "pct": 35.73,
    "started": true
   },
   {
    "module": "advapi32",
    "apis": 624,
-   "implemented": 123,
-   "pct": 19.71,
+   "implemented": 129,
+   "pct": 20.67,
    "started": true
   },
   {
    "module": "gdiplus",
    "apis": 629,
-   "implemented": 91,
-   "pct": 14.47,
+   "implemented": 96,
+   "pct": 15.26,
    "started": true
   },
   {
@@ -89,6 +89,20 @@
    "started": true
   },
   {
+   "module": "comctl32",
+   "apis": 115,
+   "implemented": 38,
+   "pct": 33.04,
+   "started": true
+  },
+  {
+   "module": "ole32",
+   "apis": 319,
+   "implemented": 36,
+   "pct": 11.29,
+   "started": true
+  },
+  {
    "module": "crypt32",
    "apis": 229,
    "implemented": 32,
@@ -96,17 +110,10 @@
    "started": true
   },
   {
-   "module": "ole32",
-   "apis": 319,
-   "implemented": 28,
-   "pct": 8.78,
-   "started": true
-  },
-  {
    "module": "oleaut32",
    "apis": 405,
-   "implemented": 26,
-   "pct": 6.42,
+   "implemented": 27,
+   "pct": 6.67,
    "started": true
   },
   {
@@ -124,6 +131,13 @@
    "started": true
   },
   {
+   "module": "shell32",
+   "apis": 257,
+   "implemented": 22,
+   "pct": 8.56,
+   "started": true
+  },
+  {
    "module": "hid",
    "apis": 45,
    "implemented": 22,
@@ -131,10 +145,10 @@
    "started": true
   },
   {
-   "module": "shell32",
-   "apis": 257,
-   "implemented": 20,
-   "pct": 7.78,
+   "module": "shlwapi",
+   "apis": 360,
+   "implemented": 18,
+   "pct": 5.0,
    "started": true
   },
   {
@@ -152,17 +166,17 @@
    "started": true
   },
   {
+   "module": "imm32",
+   "apis": 82,
+   "implemented": 15,
+   "pct": 18.29,
+   "started": true
+  },
+  {
    "module": "winspool",
    "apis": 172,
    "implemented": 13,
    "pct": 7.56,
-   "started": true
-  },
-  {
-   "module": "imm32",
-   "apis": 82,
-   "implemented": 13,
-   "pct": 15.85,
    "started": true
   },
   {
@@ -194,17 +208,17 @@
    "started": true
   },
   {
-   "module": "comctl32",
-   "apis": 115,
-   "implemented": 9,
-   "pct": 7.83,
-   "started": true
-  },
-  {
    "module": "rpcrt4",
    "apis": 447,
    "implemented": 8,
    "pct": 1.79,
+   "started": true
+  },
+  {
+   "module": "comdlg32",
+   "apis": 21,
+   "implemented": 8,
+   "pct": 38.1,
    "started": true
   },
   {
@@ -215,24 +229,10 @@
    "started": true
   },
   {
-   "module": "comdlg32",
-   "apis": 21,
-   "implemented": 7,
-   "pct": 33.33,
-   "started": true
-  },
-  {
    "module": "ddraw",
    "apis": 7,
    "implemented": 7,
    "pct": 100.0,
-   "started": true
-  },
-  {
-   "module": "shlwapi",
-   "apis": 360,
-   "implemented": 6,
-   "pct": 1.67,
    "started": true
   },
   {
@@ -243,17 +243,17 @@
    "started": true
   },
   {
+   "module": "ntdll",
+   "apis": 72,
+   "implemented": 6,
+   "pct": 8.33,
+   "started": true
+  },
+  {
    "module": "xinput1_4",
    "apis": 7,
    "implemented": 6,
    "pct": 85.71,
-   "started": true
-  },
-  {
-   "module": "ntdll",
-   "apis": 72,
-   "implemented": 4,
-   "pct": 5.56,
    "started": true
   },
   {
@@ -307,6 +307,13 @@
   },
   {
    "module": "dinput8",
+   "apis": 1,
+   "implemented": 1,
+   "pct": 100.0,
+   "started": true
+  },
+  {
+   "module": "dwrite",
    "apis": 1,
    "implemented": 1,
    "pct": 100.0,
@@ -2105,13 +2112,6 @@
    "started": false
   },
   {
-   "module": "dwrite",
-   "apis": 1,
-   "implemented": 0,
-   "pct": 0.0,
-   "started": false
-  },
-  {
    "module": "dxcore",
    "apis": 1,
    "implemented": 0,
@@ -2247,6 +2247,12 @@
  ],
  "program_rows": [
   {
+   "program": "Bat_To_Exe_Converter_x64.exe",
+   "imports": 19,
+   "covered": 19,
+   "pct": 100.0
+  },
+  {
    "program": "Far Cry 5/FarCry5.exe",
    "imports": 177,
    "covered": 177,
@@ -2277,6 +2283,24 @@
    "pct": 100.0
   },
   {
+   "program": "build/b2e/parts/GoLink.exe",
+   "imports": 207,
+   "covered": 207,
+   "pct": 100.0
+  },
+  {
+   "program": "build/b2e/parts/GoRC.exe",
+   "imports": 207,
+   "covered": 207,
+   "pct": 100.0
+  },
+  {
+   "program": "build/b2e/parts/upx.exe",
+   "imports": 207,
+   "covered": 207,
+   "pct": 100.0
+  },
+  {
    "program": "build/bcrypt_probe.exe",
    "imports": 74,
    "covered": 74,
@@ -2301,6 +2325,18 @@
    "pct": 100.0
   },
   {
+   "program": "build/comctl32_imagelist.x86_64/comctl32_imagelist.exe",
+   "imports": 96,
+   "covered": 96,
+   "pct": 100.0
+  },
+  {
+   "program": "build/comctl32_statusbar.x86_64/comctl32_statusbar.exe",
+   "imports": 83,
+   "covered": 83,
+   "pct": 100.0
+  },
+  {
    "program": "build/comctl32_subclass_work/ord.exe",
    "imports": 54,
    "covered": 54,
@@ -2310,6 +2346,12 @@
    "program": "build/comctl32_subclass_work/probe.exe",
    "imports": 60,
    "covered": 60,
+   "pct": 100.0
+  },
+  {
+   "program": "build/comctl32_toolbar.x86_64/comctl32_toolbar.exe",
+   "imports": 87,
+   "covered": 87,
    "pct": 100.0
   },
   {
@@ -2346,6 +2388,12 @@
    "program": "build/core_console_io_probe.exe",
    "imports": 60,
    "covered": 60,
+   "pct": 100.0
+  },
+  {
+   "program": "build/core_cs/cs_x64.exe",
+   "imports": 58,
+   "covered": 58,
    "pct": 100.0
   },
   {
@@ -2448,6 +2496,12 @@
    "program": "build/core_stdio_probe.exe",
    "imports": 61,
    "covered": 61,
+   "pct": 100.0
+  },
+  {
+   "program": "build/core_timer_zero_probe.exe",
+   "imports": 56,
+   "covered": 56,
    "pct": 100.0
   },
   {
@@ -2631,9 +2685,21 @@
    "pct": 100.0
   },
   {
+   "program": "build/dwrite_custom_x86_64/probe.exe",
+   "imports": 47,
+   "covered": 47,
+   "pct": 100.0
+  },
+  {
    "program": "build/exitprobe/p.exe",
    "imports": 57,
    "covered": 57,
+   "pct": 100.0
+  },
+  {
+   "program": "build/gdi_brush_clip/gdi_brush_clip_x86_64.exe",
+   "imports": 109,
+   "covered": 109,
    "pct": 100.0
   },
   {
@@ -2673,15 +2739,45 @@
    "pct": 100.0
   },
   {
+   "program": "build/k32_childprog/x86_64-i686/app/probe.exe",
+   "imports": 67,
+   "covered": 67,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_childprog/x86_64-x86_64/app/probe.exe",
+   "imports": 67,
+   "covered": 67,
+   "pct": 100.0
+  },
+  {
    "program": "build/k32_cpu_info/x86_64/probe.exe",
    "imports": 79,
    "covered": 79,
    "pct": 100.0
   },
   {
+   "program": "build/k32_datafile/i686/probe.exe",
+   "imports": 27,
+   "covered": 27,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_datafile/x86_64/probe.exe",
+   "imports": 59,
+   "covered": 59,
+   "pct": 100.0
+  },
+  {
    "program": "build/k32_dll_reload/x86_64/probe.exe",
-   "imports": 48,
-   "covered": 48,
+   "imports": 55,
+   "covered": 55,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_dll_unbundled/x86_64/app/probe.exe",
+   "imports": 52,
+   "covered": 52,
    "pct": 100.0
   },
   {
@@ -2709,6 +2805,24 @@
    "pct": 100.0
   },
   {
+   "program": "build/k32_memlayout/no_aslr.exe",
+   "imports": 61,
+   "covered": 61,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_memlayout/x86_64.exe",
+   "imports": 57,
+   "covered": 57,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_memreset_probe.exe",
+   "imports": 56,
+   "covered": 56,
+   "pct": 100.0
+  },
+  {
    "program": "build/k32_misc_gaps/x86_64/probe.exe",
    "imports": 66,
    "covered": 66,
@@ -2733,6 +2847,78 @@
    "pct": 100.0
   },
   {
+   "program": "build/k32_procdup_x86_64/probe.exe",
+   "imports": 61,
+   "covered": 61,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_resupdate/i686/plain_x86_64.exe",
+   "imports": 68,
+   "covered": 68,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_resupdate/i686/probe_x86_64.exe",
+   "imports": 68,
+   "covered": 68,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_resupdate/i686/s_probe_x86_64.exe",
+   "imports": 68,
+   "covered": 68,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_resupdate/i686/updated.exe",
+   "imports": 68,
+   "covered": 68,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_resupdate/tmpl/plain_x86_64.exe",
+   "imports": 68,
+   "covered": 68,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_resupdate/tmpl/probe_x86_64.exe",
+   "imports": 68,
+   "covered": 68,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_resupdate/tmpl/s_probe_x86_64.exe",
+   "imports": 68,
+   "covered": 68,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_resupdate/x86_64/plain_x86_64.exe",
+   "imports": 68,
+   "covered": 68,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_resupdate/x86_64/probe_x86_64.exe",
+   "imports": 68,
+   "covered": 68,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_resupdate/x86_64/s_probe_x86_64.exe",
+   "imports": 68,
+   "covered": 68,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_resupdate/x86_64/updated.exe",
+   "imports": 68,
+   "covered": 68,
+   "pct": 100.0
+  },
+  {
    "program": "build/k32_suspend_waits_x86_64/probe.exe",
    "imports": 55,
    "covered": 55,
@@ -2740,8 +2926,8 @@
   },
   {
    "program": "build/k32_sys_extras_x86_64/probe.exe",
-   "imports": 72,
-   "covered": 72,
+   "imports": 80,
+   "covered": 80,
    "pct": 100.0
   },
   {
@@ -3039,6 +3225,12 @@
    "pct": 100.0
   },
   {
+   "program": "build/user32_configure.x86_64/user32_configure.exe",
+   "imports": 58,
+   "covered": 58,
+   "pct": 100.0
+  },
+  {
    "program": "build/user32_display_modes_x86_64/probe.exe",
    "imports": 66,
    "covered": 66,
@@ -3054,6 +3246,24 @@
    "program": "build/user32_hook_probe.exe",
    "imports": 74,
    "covered": 74,
+   "pct": 100.0
+  },
+  {
+   "program": "build/user32_icon_handle_probe.exe",
+   "imports": 55,
+   "covered": 55,
+   "pct": 100.0
+  },
+  {
+   "program": "build/user32_invalidate/x86_64/probe.exe",
+   "imports": 64,
+   "covered": 64,
+   "pct": 100.0
+  },
+  {
+   "program": "build/user32_menubar/x86_64/probe.exe",
+   "imports": 84,
+   "covered": 84,
    "pct": 100.0
   },
   {
@@ -3078,6 +3288,12 @@
    "program": "build/user32_minmax/user32_minmax.exe",
    "imports": 61,
    "covered": 61,
+   "pct": 100.0
+  },
+  {
+   "program": "build/user32_misc_exports/x86_64/probe.exe",
+   "imports": 117,
+   "covered": 117,
    "pct": 100.0
   },
   {
@@ -3124,8 +3340,8 @@
   },
   {
    "program": "build/win32_dll_gaps_probe.exe",
-   "imports": 150,
-   "covered": 150,
+   "imports": 158,
+   "covered": 158,
    "pct": 100.0
   },
   {
@@ -3168,6 +3384,18 @@
    "program": "build/win32_remaining_probe.exe",
    "imports": 123,
    "covered": 123,
+   "pct": 100.0
+  },
+  {
+   "program": "build/win32_shell_misc/x86_64/probe.exe",
+   "imports": 95,
+   "covered": 95,
+   "pct": 100.0
+  },
+  {
+   "program": "build/win32_shell_ole/x86_64/probe.exe",
+   "imports": 83,
+   "covered": 83,
    "pct": 100.0
   },
   {
@@ -3234,6 +3462,16 @@
    "CoWaitForMultipleHandles",
    "RoInitialize",
    "RoUninitialize"
+  ],
+  "comctl32": [
+   "CreateStatusWindow",
+   "CreateToolbar",
+   "DrawStatusText",
+   "ImageList_AddIcon",
+   "ImageList_GetFlags",
+   "ImageList_GetImageRect",
+   "ImageList_LoadImage",
+   "ImageList_SetFlags"
   ],
   "comdlg32": [
    "ChooseColorA.part.0"
@@ -3308,15 +3546,18 @@
    "GdipCreateBitmapFromResource.part.0",
    "GdipGet##Name",
    "GdipInitializePalette.cold",
-   "GdipSet##Name"
+   "GdipSet##Name",
+   "name"
   ],
   "iphlpapi": [
    "GetIfTable2Ex.part.0"
   ],
   "kernel32": [
    "DelayLoadFailureHook",
+   "EnumResourceNamesW.part.0",
    "FindFirstFileExA.part.0",
    "FreeEnvironmentStrings",
+   "GetAtomNameA.part.0",
    "GetComputerNameExW.part.0",
    "GetEnvironmentStringsA",
    "GetFullPathNameA.part.0",
@@ -3334,6 +3575,7 @@
    "QueryFullProcessImageNameW.part.0",
    "__C_specific_handler",
    "__chkstk",
+   "lstrlen",
    "name"
   ],
   "msvcp140": [
@@ -3952,6 +4194,7 @@
    "_isnanf",
    "_itoa",
    "_itoa_s",
+   "_itow",
    "_itow_s",
    "_kbhit",
    "_ldclass",
@@ -3994,6 +4237,7 @@
    "_open",
    "_open_osfhandle",
    "_pclose",
+   "_pctype",
    "_popen",
    "_purecall",
    "_putch",
@@ -4077,6 +4321,7 @@
    "_unlock",
    "_unlock_file",
    "_unlock_locales",
+   "_utime",
    "_utime64",
    "_vscprintf",
    "_vsnprintf",
@@ -4154,6 +4399,7 @@
    "_wtoi64",
    "_wtol",
    "abort",
+   "abs",
    "acos",
    "acosf",
    "acosh",
@@ -4621,6 +4867,7 @@
   "ntdll": [
    "LdrRegisterDllNotification",
    "LdrUnregisterDllNotification",
+   "NtClose",
    "NtContinue",
    "NtCreateFile",
    "NtDelayExecution",
@@ -4628,9 +4875,12 @@
    "NtQueryDirectoryFile",
    "NtQueryInformationFile",
    "NtQueryPerformanceCounter",
+   "NtQuerySection",
    "NtQuerySystemInformation",
    "NtQueryTimerResolution",
+   "NtQueryVirtualMemory",
    "NtSetTimerResolution",
+   "NtUnmapViewOfSection",
    "NtWriteFile",
    "RtlAddVectoredContinueHandler",
    "RtlAddVectoredExceptionHandler",
@@ -4649,7 +4899,11 @@
    "RtlUnwindEx",
    "RtlVerifyVersionInfo",
    "RtlVirtualUnwind",
+   "ZwClose",
+   "ZwQuerySection",
    "ZwQuerySystemInformation",
+   "ZwQueryVirtualMemory",
+   "ZwUnmapViewOfSection",
    "__chkstk",
    "_alloca_probe",
    "_chkstk"
@@ -4685,9 +4939,14 @@
    "GetProcessDpiAwareness",
    "SetProcessDpiAwareness"
   ],
+  "shell32": [
+   "SHGetFileInfoA.part.0",
+   "SHGetFileInfoW.part.0"
+  ],
   "shlwapi": [
    "PathCanonicalizeA.part.0",
-   "PathCanonicalizeW.part.0"
+   "PathCanonicalizeW.part.0",
+   "PathCompactPathA.part.0"
   ],
   "steamclient64": [
    "Breakpad_SteamMiniDumpInit",

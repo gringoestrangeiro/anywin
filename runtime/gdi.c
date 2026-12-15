@@ -32,6 +32,8 @@ gdi_obj *gdi_get(HGDIOBJ h, int type)
         return NULL;
     if (type && t != type)
         return NULL;
+    if (t == GDI_OBJ_BITMAP && o->u.bmp->copy)
+        surface_copy_in(o->u.bmp);
     return o;
 }
 
@@ -49,6 +51,8 @@ gdi_dc *gdi_get_dc(HDC h)
         if (aw_live_dc_refresh)
             aw_live_dc_refresh(h, d->hwnd);
     }
+    if (d->surf && d->surf->copy)
+        surface_copy_in(d->surf);
     return d;
 }
 
@@ -68,9 +72,10 @@ void gdi_window_dc_reset(HDC hdc, int org_x, int org_y, const aw_region *vis)
         return;
     gdi_dc *d = o->u.dc;
     rgn_copy(&d->vis, vis);
-    rgn_copy(&d->clip, &d->vis);
-    d->vx = org_x;
-    d->vy = org_y;
+    d->vx += org_x - d->org_x; /* the program's viewport origin stays */
+    d->vy += org_y - d->org_y;
+    d->org_x = org_x;
+    d->org_y = org_y;
     gdi_clip_update(d);
 }
 
@@ -113,6 +118,9 @@ static void obj_free(gdi_obj *o)
         break;
     case GDI_OBJ_PAL:
         free(o->u.pal.e);
+        break;
+    case GDI_OBJ_BRUSH:
+        surface_free(o->u.brush.pat);
         break;
     default:
         break;
@@ -317,7 +325,19 @@ void gdi_unmap(const gdi_dc *d, int dx, int dy, int *lx, int *ly)
     *ly = dy - d->vy + d->wy;
 }
 
-void gdi_clip_update(gdi_dc *d) { rgn_bbox(&d->clip, &d->cb); }
+void gdi_clip_update(gdi_dc *d)
+{
+    rgn_copy(&d->clip, &d->vis);
+    if (d->has_app) {
+        aw_region a;
+        rgn_init(&a);
+        rgn_copy(&a, &d->app);
+        rgn_offset(&a, d->org_x, d->org_y);
+        rgn_intersect(&d->clip, &a);
+        rgn_free(&a);
+    }
+    rgn_bbox(&d->clip, &d->cb);
+}
 
 void gdi_mark(gdi_dc *d, const RECT *dev) { surface_mark_dirty(d->surf, dev); }
 
@@ -365,11 +385,19 @@ int gdi_brush_get(const gdi_dc *d, HGDIOBJ h, gdi_brush *b)
     memset(b, 0, sizeof *b);
     b->fg = gdi_px(c);
     gdi_obj *o = gdi_get(h, GDI_OBJ_BRUSH);
+    b->ox = d->org_x + d->brush_x;
+    b->oy = d->org_y + d->brush_y;
     if (o && o->u.brush.style == BS_HATCHED) {
-        b->hatched = 1;
+        b->patterned = 1;
         b->bits = hatch_bits[o->u.brush.hatch];
         b->bg = gdi_px(d->bk_color);
         b->opaque = d->bk_mode == OPAQUE;
+    } else if (o && o->u.brush.pat) {
+        b->patterned = 1;
+        b->pat = o->u.brush.pat;
+        b->mono = o->u.brush.mono;
+        b->fg = gdi_px(d->text_color);
+        b->bg = gdi_px(d->bk_color);
     }
     return 1;
 }
@@ -415,9 +443,35 @@ static gdi_obj *dc_alloc(int type, gdi_dc **out)
     return o;
 }
 
+/* one SaveDC level: a copy of the DC's scalar state, a reference to each object it had selected and
+ * its own copy of the application clip region */
+struct gdi_saved {
+    struct gdi_saved *prev;
+    gdi_dc state; /* only the attributes RestoreDC puts back are read; its regions are not owned */
+    aw_region app;
+};
+
+static void saved_drop(gdi_dc *d, int refs)
+{
+    struct gdi_saved *s = d->saved;
+    d->saved = s->prev;
+    d->nsaved--;
+    if (refs) {
+        deselect_ref(s->state.pen);
+        deselect_ref(s->state.brush);
+        deselect_ref(s->state.font);
+        deselect_ref(s->state.bmp);
+        deselect_ref(s->state.pal);
+    }
+    rgn_free(&s->app);
+    free(s);
+}
+
 /* releases everything a DC owns; the table slot is freed by the caller */
 static void dc_release(gdi_dc *d)
 {
+    while (d->saved)
+        saved_drop(d, 1);
     deselect_ref(d->pen);
     deselect_ref(d->brush);
     deselect_ref(d->font);
@@ -433,6 +487,7 @@ static void dc_release(gdi_dc *d)
     }
     rgn_free(&d->vis);
     rgn_free(&d->clip);
+    rgn_free(&d->app);
     free(d);
 }
 
@@ -457,9 +512,8 @@ HDC gdi_create_window_dc(HWND hwnd, aw_surface *surf, int org_x, int org_y, cons
         RECT all = {0, 0, surf ? surf->w : 0, surf ? surf->h : 0};
         rgn_set_rect(&d->vis, &all);
     }
-    rgn_copy(&d->clip, &d->vis);
-    d->vx = org_x;
-    d->vy = org_y;
+    d->vx = d->org_x = org_x;
+    d->vy = d->org_y = org_y;
     gdi_clip_update(d);
     return (HDC)obj_handle(o);
 }
@@ -514,7 +568,6 @@ API(gdi32, HDC, CreateCompatibleDC, (HDC ref))
     d->bmp = d->def_bmp;
     RECT one = {0, 0, 1, 1};
     rgn_set_rect(&d->vis, &one);
-    rgn_set_rect(&d->clip, &one);
     gdi_clip_update(d);
     return (HDC)obj_handle(o);
 }
@@ -557,6 +610,49 @@ API(gdi32, HBRUSH, CreateHatchBrush, (int style, COLORREF color))
     o->u.brush.color = color & 0x00FFFFFFu;
     o->u.brush.hatch = style;
     return (HBRUSH)obj_handle(o);
+}
+
+/* the brush keeps a copy of the pixels: the bitmap may be drawn on or deleted afterwards */
+API(gdi32, HBRUSH, CreatePatternBrush, (HBITMAP bmp))
+{
+    gdi_obj *b = gdi_get(bmp, GDI_OBJ_BITMAP);
+    if (!b) {
+        set_err(AW_ERROR_INVALID_HANDLE);
+        return NULL;
+    }
+    gdi_obj *o = obj_new(GDI_OBJ_BRUSH);
+    o->u.brush.style = 3; /* BS_PATTERN */
+    o->u.brush.mono = b->mono;
+    o->u.brush.source = (ULONG_PTR)bmp;
+    o->u.brush.pat = surface_new(b->u.bmp->w, b->u.bmp->h);
+    for (int y = 0; y < b->u.bmp->h; y++)
+        memcpy(surface_row(o->u.brush.pat, y), surface_row(b->u.bmp, y), sizeof(uint32_t) * (size_t)b->u.bmp->w);
+    return (HBRUSH)obj_handle(o);
+}
+
+API(gdi32, BOOL, SetBrushOrgEx, (HDC hdc, int x, int y, POINT *old))
+{
+    gdi_dc *d = gdi_get_dc(hdc);
+    if (!d) {
+        set_err(AW_ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (old)
+        *old = (POINT){d->brush_x, d->brush_y};
+    d->brush_x = x;
+    d->brush_y = y;
+    return TRUE;
+}
+
+API(gdi32, BOOL, GetBrushOrgEx, (HDC hdc, POINT *out))
+{
+    gdi_dc *d = gdi_get_dc(hdc);
+    if (!d || !out) {
+        set_err(d ? AW_ERROR_INVALID_PARAMETER : AW_ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    *out = (POINT){d->brush_x, d->brush_y};
+    return TRUE;
 }
 
 API(gdi32, HPEN, CreatePen, (int style, int width, COLORREF color))
@@ -668,7 +764,7 @@ API(gdi32, HGDIOBJ, SelectObject, (HDC hdc, HGDIOBJ h))
         d->surf = o->u.bmp;
         RECT full = {0, 0, d->surf->w, d->surf->h};
         rgn_set_rect(&d->vis, &full);
-        rgn_copy(&d->clip, &d->vis);
+        d->has_app = 0;
         gdi_clip_update(d);
     }
     return old;
@@ -677,6 +773,83 @@ API(gdi32, HGDIOBJ, SelectObject, (HDC hdc, HGDIOBJ h))
 /* ---------------------------------------------------------------------- */
 /* public API: DC state                                                    */
 /* ---------------------------------------------------------------------- */
+
+API(gdi32, int, SaveDC, (HDC hdc))
+{
+    gdi_dc *d = gdi_get_dc(hdc);
+    struct gdi_saved *s = d ? calloc(1, sizeof *s) : NULL;
+    if (!s) {
+        set_err(AW_ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    s->state = *d;
+    rgn_init(&s->app);
+    rgn_copy(&s->app, &d->app);
+    select_ref(d->pen);
+    select_ref(d->brush);
+    select_ref(d->font);
+    select_ref(d->bmp);
+    select_ref(d->pal);
+    s->prev = d->saved;
+    d->saved = s;
+    return ++d->nsaved;
+}
+
+/* level > 0: that SaveDC result; level < 0: counted back from the newest. The levels above are dropped. */
+API(gdi32, BOOL, RestoreDC, (HDC hdc, int level))
+{
+    gdi_dc *d = gdi_get_dc(hdc);
+    int want = !d ? 0 : level > 0 ? level : d->nsaved + level + 1;
+    if (!d || !level || want < 1 || want > d->nsaved) {
+        set_err(d ? AW_ERROR_INVALID_PARAMETER : AW_ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    while (d->nsaved > want)
+        saved_drop(d, 1);
+    const gdi_dc *o = &d->saved->state;
+    HGDIOBJ bmp = d->bmp;
+    deselect_ref(d->pen);
+    deselect_ref(d->brush);
+    deselect_ref(d->font);
+    deselect_ref(d->bmp);
+    deselect_ref(d->pal);
+    d->pen = o->pen;
+    d->brush = o->brush;
+    d->font = o->font;
+    d->bmp = o->bmp;
+    d->pal = o->pal;
+    d->text_color = o->text_color;
+    d->bk_color = o->bk_color;
+    d->dc_brush = o->dc_brush;
+    d->dc_pen = o->dc_pen;
+    d->bk_mode = o->bk_mode;
+    d->rop2 = o->rop2;
+    d->text_align = o->text_align;
+    d->poly_fill = o->poly_fill;
+    d->stretch_mode = o->stretch_mode;
+    d->cur_x = o->cur_x;
+    d->cur_y = o->cur_y;
+    d->vx = o->vx - o->org_x + d->org_x; /* the window may have moved since */
+    d->vy = o->vy - o->org_y + d->org_y;
+    d->wx = o->wx;
+    d->wy = o->wy;
+    d->map_mode = o->map_mode;
+    d->brush_x = o->brush_x;
+    d->brush_y = o->brush_y;
+    if (!d->is_window && d->bmp != bmp) {
+        gdi_obj *b = gdi_get(d->bmp, GDI_OBJ_BITMAP);
+        if (b) {
+            d->surf = b->u.bmp;
+            RECT full = {0, 0, d->surf->w, d->surf->h};
+            rgn_set_rect(&d->vis, &full);
+        }
+    }
+    d->has_app = o->has_app;
+    rgn_copy(&d->app, &d->saved->app);
+    saved_drop(d, 0); /* its references are the DC's now */
+    gdi_clip_update(d);
+    return TRUE;
+}
 
 #define DC_OR_FAIL(d, hdc, fail)                                                                   \
     gdi_dc *d = gdi_get_dc(hdc);                                                                   \
@@ -783,12 +956,33 @@ API(gdi32, BOOL, MoveToEx, (HDC hdc, int x, int y, POINT *old))
 API(gdi32, BOOL, SetViewportOrgEx, (HDC hdc, int x, int y, POINT *old))
 {
     DC_OR_FAIL(d, hdc, FALSE)
+    /* relative to the DC's origin: vx / vy also carry where a window DC's window is on its surface */
     if (old) {
-        old->x = d->vx;
-        old->y = d->vy;
+        old->x = d->vx - d->org_x;
+        old->y = d->vy - d->org_y;
     }
-    d->vx = x;
-    d->vy = y;
+    d->vx = x + d->org_x;
+    d->vy = y + d->org_y;
+    return TRUE;
+}
+
+API(gdi32, BOOL, GetViewportOrgEx, (HDC hdc, POINT *out))
+{
+    DC_OR_FAIL(d, hdc, FALSE)
+    if (!out)
+        return FALSE;
+    out->x = d->vx - d->org_x;
+    out->y = d->vy - d->org_y;
+    return TRUE;
+}
+
+API(gdi32, BOOL, GetWindowOrgEx, (HDC hdc, POINT *out))
+{
+    DC_OR_FAIL(d, hdc, FALSE)
+    if (!out)
+        return FALSE;
+    out->x = d->wx;
+    out->y = d->wy;
     return TRUE;
 }
 
@@ -845,6 +1039,35 @@ API(gdi32, BOOL, SetRectRgn, (HRGN h, int l, int t, int r, int b))
     return TRUE;
 }
 
+/* a = a <mode> b for RGN_AND .. RGN_COPY (b becomes the result for RGN_COPY) */
+static void region_op(aw_region *a, const aw_region *b, int mode)
+{
+    switch (mode) {
+    case RGN_AND:
+        rgn_intersect(a, b);
+        break;
+    case RGN_OR:
+        rgn_union(a, b);
+        break;
+    case RGN_DIFF:
+        rgn_subtract(a, b);
+        break;
+    case RGN_XOR: {
+        aw_region t;
+        rgn_init(&t);
+        rgn_copy(&t, b);
+        rgn_subtract(&t, a);
+        rgn_subtract(a, b);
+        rgn_union(a, &t);
+        rgn_free(&t);
+        break;
+    }
+    default:
+        rgn_copy(a, b);
+        break;
+    }
+}
+
 API(gdi32, int, CombineRgn, (HRGN dst, HRGN s1, HRGN s2, int mode))
 {
     gdi_obj *D = gdi_get(dst, GDI_OBJ_REGION), *A = gdi_get(s1, GDI_OBJ_REGION);
@@ -853,46 +1076,19 @@ API(gdi32, int, CombineRgn, (HRGN dst, HRGN s1, HRGN s2, int mode))
         set_err(AW_ERROR_INVALID_HANDLE);
         return 0;
     }
-    aw_region t1, t2, x1, x2;
-    rgn_init(&t1);
-    rgn_init(&t2);
-    rgn_init(&x1);
-    rgn_init(&x2);
-    rgn_copy(&t1, &A->u.rgn);
-    rgn_copy(&t2, &B->u.rgn);
-    switch (mode) {
-    case RGN_AND:
-        rgn_intersect(&t1, &t2);
-        break;
-    case RGN_OR:
-        rgn_union(&t1, &t2);
-        break;
-    case RGN_DIFF:
-        rgn_subtract(&t1, &t2);
-        break;
-    case RGN_XOR:
-        rgn_copy(&x1, &t1);
-        rgn_copy(&x2, &t2);
-        rgn_subtract(&x1, &t2);
-        rgn_subtract(&x2, &t1);
-        rgn_union(&x1, &x2);
-        rgn_copy(&t1, &x1);
-        break;
-    case RGN_COPY:
-        break;
-    default:
-        rgn_free(&t1);
-        rgn_free(&t2);
-        rgn_free(&x1);
-        rgn_free(&x2);
+    if (mode < RGN_AND || mode > RGN_COPY) {
         set_err(AW_ERROR_INVALID_PARAMETER);
         return 0;
     }
+    aw_region t1, t2;
+    rgn_init(&t1);
+    rgn_init(&t2);
+    rgn_copy(&t1, &A->u.rgn);
+    rgn_copy(&t2, &B->u.rgn);
+    region_op(&t1, &t2, mode);
     rgn_copy(&D->u.rgn, &t1);
     rgn_free(&t1);
     rgn_free(&t2);
-    rgn_free(&x1);
-    rgn_free(&x2);
     return region_type(&D->u.rgn);
 }
 
@@ -932,42 +1128,80 @@ API(gdi32, BOOL, EqualRgn, (HRGN a, HRGN b))
     return (A && B) ? gdi_rgn_equal(&A->u.rgn, &B->u.rgn) : FALSE;
 }
 
-API(gdi32, int, SelectClipRgn, (HDC hdc, HRGN h))
+int gdi_clip_select(gdi_dc *d, const aw_region *g, int mode)
 {
-    DC_OR_FAIL(d, hdc, 0)
-    if (!h) {
-        rgn_copy(&d->clip, &d->vis);
+    if (!g) {
+        d->has_app = 0;
     } else {
-        gdi_obj *o = gdi_get(h, GDI_OBJ_REGION);
-        if (!o) {
-            set_err(AW_ERROR_INVALID_HANDLE);
-            return 0;
+        if (!d->has_app && mode != RGN_COPY) { /* no region yet: start from the whole device */
+            RECT all = {-d->org_x, -d->org_y, (d->surf ? d->surf->w : 0) - d->org_x,
+                        (d->surf ? d->surf->h : 0) - d->org_y};
+            rgn_set_rect(&d->app, &all);
         }
-        rgn_copy(&d->clip, &o->u.rgn);
-        rgn_intersect(&d->clip, &d->vis);
+        region_op(&d->app, g, mode);
+        d->has_app = 1;
     }
     gdi_clip_update(d);
     return region_type(&d->clip);
 }
 
+/* HRGN clip regions are in device units relative to the DC origin, not logical coordinates */
+API(gdi32, int, ExtSelectClipRgn, (HDC hdc, HRGN h, int mode))
+{
+    DC_OR_FAIL(d, hdc, 0)
+    if (mode < RGN_AND || mode > RGN_COPY || (!h && mode != RGN_COPY)) {
+        set_err(AW_ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    gdi_obj *o = h ? gdi_get(h, GDI_OBJ_REGION) : NULL;
+    if (h && !o) {
+        set_err(AW_ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    return gdi_clip_select(d, o ? &o->u.rgn : NULL, mode);
+}
+
+API(gdi32, int, SelectClipRgn, (HDC hdc, HRGN h)) { return __aw_gdi32_ExtSelectClipRgn(hdc, h, RGN_COPY); }
+
+/* 1: the application's clip region copied into h; 0: none selected; -1: error */
+API(gdi32, int, GetClipRgn, (HDC hdc, HRGN h))
+{
+    DC_OR_FAIL(d, hdc, -1)
+    gdi_obj *o = gdi_get(h, GDI_OBJ_REGION);
+    if (!o) {
+        set_err(AW_ERROR_INVALID_HANDLE);
+        return -1;
+    }
+    if (!d->has_app)
+        return 0;
+    rgn_copy(&o->u.rgn, &d->app);
+    return 1;
+}
+
+/* a logical rectangle in clip region coordinates */
+static int clip_rect_op(gdi_dc *d, int l, int t, int r, int b, int mode)
+{
+    RECT lr = {l, t, r, b}, dr;
+    gdi_map_rect(d, &lr, &dr);
+    aw_region g;
+    rgn_init(&g);
+    rgn_set_rect(&g, &dr);
+    rgn_offset(&g, -d->org_x, -d->org_y);
+    int type = gdi_clip_select(d, &g, mode);
+    rgn_free(&g);
+    return type;
+}
+
 API(gdi32, int, IntersectClipRect, (HDC hdc, int l, int t, int r, int b))
 {
     DC_OR_FAIL(d, hdc, 0)
-    RECT lr = {l, t, r, b}, dr;
-    gdi_map_rect(d, &lr, &dr);
-    rgn_intersect_rect(&d->clip, &dr);
-    gdi_clip_update(d);
-    return region_type(&d->clip);
+    return clip_rect_op(d, l, t, r, b, RGN_AND);
 }
 
 API(gdi32, int, ExcludeClipRect, (HDC hdc, int l, int t, int r, int b))
 {
     DC_OR_FAIL(d, hdc, 0)
-    RECT lr = {l, t, r, b}, dr;
-    gdi_map_rect(d, &lr, &dr);
-    rgn_subtract_rect(&d->clip, &dr);
-    gdi_clip_update(d);
-    return region_type(&d->clip);
+    return clip_rect_op(d, l, t, r, b, RGN_DIFF);
 }
 
 API(gdi32, int, GetClipBox, (HDC hdc, RECT *out))

@@ -56,6 +56,13 @@ typedef struct {
     char lfFaceName[32];
 } LOGFONT_L;
 
+/* LOGFONTW: the same numbers, a UTF-16 face name */
+typedef struct {
+    LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight;
+    BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet, lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily;
+    WCHAR lfFaceName[32];
+} LOGFONTW_L;
+
 /* CHOOSEFONT, x64 */
 typedef struct {
     DWORD lStructSize;
@@ -225,6 +232,10 @@ static int file_dialog(int save, int overwrite, const char *title, const char *d
                 nf++;
             }
     }
+    for (int i = 0; i < nf; i++) /* both choosers separate patterns with spaces, Win32 with ';' */
+        for (char *p = filt[i][1]; *p; p++)
+            if (*p == ';')
+                *p = ' ';
     char *z[96], *k[16];
     char bufs[40][512];
     int zi = 0, ki = 0, bi = 0;
@@ -372,58 +383,91 @@ API(comdlg32, BOOL, ChooseColorA, (CHOOSECOLOR_L * cc))
 }
 
 /* ---- font chooser ---------------------------------------------------------------------- */
-/* Reads "Family [Style words] Size" as printed by the chooser; the size is the last word */
-API(comdlg32, BOOL, ChooseFontA, (CHOOSEFONT_L * cf))
+/* Runs the chooser with `face` preselected and reads "Family [Style words] Size" as it prints it; the
+ * size is the last word. Returns 0 when cancelled or when no chooser is installed. */
+typedef struct {
+    char face[128];
+    int size, bold, italic;
+} font_choice;
+
+static int font_dialog(const char *face, int pt, font_choice *c)
 {
-    if (!cf || !cf->lpLogFont) {
-        cderr = ERR_INVALID_PARAMETER;
-        return FALSE;
-    }
-    cderr = 0;
-    char init[128];
-    int pt = cf->iPointSize > 0 ? cf->iPointSize / 10 : 10;
-    snprintf(init, sizeof init, "%s %d", cf->lpLogFont->lfFaceName[0] ? cf->lpLogFont->lfFaceName : "Sans", pt);
     char a3[160];
-    snprintf(a3, sizeof a3, "--font=%s", init);
+    snprintf(a3, sizeof a3, "--font=%s %d", *face ? face : "Sans", pt);
     char *z[] = {"zenity", "--font-selection", a3, NULL};
     char out[256];
     int used_kde = 0;
     int r = run_chooser(z, NULL, out, sizeof out, &used_kde);
     strip_eol(out);
     if (r != 0 || !out[0])
-        return FALSE;
+        return 0;
     char *last = strrchr(out, ' ');
     if (!last)
-        return FALSE;
+        return 0;
     int size = atoi(last + 1);
     *last = 0;
-    LOGFONT_L lf = *cf->lpLogFont;
-    lf.lfWeight = 400;
-    lf.lfItalic = 0;
-    char *word = out;
-    char face[32] = "";
+    c->size = size > 0 ? size : pt;
+    c->bold = c->italic = 0;
     size_t fl = 0;
-    for (char *tok = strtok(word, " "); tok; tok = strtok(NULL, " ")) {
+    for (char *tok = strtok(out, " "); tok; tok = strtok(NULL, " ")) {
         if (!strcasecmp(tok, "Bold")) {
-            lf.lfWeight = 700;
+            c->bold = 1;
             continue;
         }
         if (!strcasecmp(tok, "Italic")) {
-            lf.lfItalic = 1;
+            c->italic = 1;
             continue;
         }
-        if (fl)
-            face[fl++] = ' ';
         size_t tl = strlen(tok);
-        if (fl + tl < sizeof face - 1) {
-            memcpy(face + fl, tok, tl);
-            fl += tl;
-        }
+        if (fl + tl + 2 > sizeof c->face)
+            break;
+        if (fl)
+            c->face[fl++] = ' ';
+        memcpy(c->face + fl, tok, tl);
+        fl += tl;
     }
-    face[fl] = 0;
-    snprintf(lf.lfFaceName, sizeof lf.lfFaceName, "%s", face);
-    lf.lfHeight = -(LONG)((size > 0 ? size : pt) * 96 / 72);
-    *cf->lpLogFont = lf;
-    cf->iPointSize = (INT)((size > 0 ? size : pt) * 10);
+    c->face[fl] = 0;
+    return 1;
+}
+
+/* A and W: the CHOOSEFONT layout is the same, only the LOGFONT face name differs */
+static BOOL choose_font(CHOOSEFONT_L *cf, int wide)
+{
+    if (!cf || !cf->lpLogFont) {
+        cderr = ERR_INVALID_PARAMETER;
+        return FALSE;
+    }
+    cderr = 0;
+    LOGFONT_L *a = cf->lpLogFont;
+    LOGFONTW_L *w = (LOGFONTW_L *)cf->lpLogFont;
+    char face[128];
+    if (wide) {
+        int n = 0;
+        while (n < 31 && w->lfFaceName[n])
+            n++;
+        aw_w2u_term(w->lfFaceName, n, face, sizeof face);
+    } else {
+        snprintf(face, sizeof face, "%.31s", a->lfFaceName);
+    }
+    font_choice c;
+    if (!font_dialog(face, cf->iPointSize > 0 ? cf->iPointSize / 10 : 10, &c))
+        return FALSE;
+    /* the numeric members are at the same offsets in both structures */
+    a->lfWeight = c.bold ? 700 : 400;
+    a->lfItalic = (BYTE)c.italic;
+    a->lfHeight = -(LONG)(c.size * 96 / 72);
+    if (wide) {
+        memset(w->lfFaceName, 0, sizeof w->lfFaceName);
+        WCHAR *name = aw_u2w(c.face, -1);
+        for (int i = 0; name && i < 31 && name[i]; i++)
+            w->lfFaceName[i] = name[i];
+        free(name);
+    } else {
+        snprintf(a->lfFaceName, sizeof a->lfFaceName, "%.31s", c.face);
+    }
+    cf->iPointSize = (INT)(c.size * 10);
     return TRUE;
 }
+
+API(comdlg32, BOOL, ChooseFontA, (CHOOSEFONT_L * cf)) { return choose_font(cf, 0); }
+API(comdlg32, BOOL, ChooseFontW, (CHOOSEFONT_L * cf)) { return choose_font(cf, 1); }

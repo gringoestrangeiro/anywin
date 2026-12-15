@@ -14,6 +14,7 @@
  * name (the base name of aw_exe_win); other processes report their Linux name (the comm in
  * /proc/PID/stat). Thread ids are Linux tids, which GetCurrentThreadId returns (sync.c). */
 #include "aw.h"
+#include "k32.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <stddef.h>
@@ -275,6 +276,11 @@ static void read_status(int pid, struct pmem *m)
         kb_line(line, "VmData:", &m->vdata);
     }
     fclose(f);
+    if (pid == (int)getpid()) { /* address space reserved by k32_lowmem.c is free to the program */
+        uint64_t held = aw_lowmem_reserved_bytes();
+        m->vsize = m->vsize > held ? m->vsize - held : 0;
+        m->vpeak = m->vpeak > held ? m->vpeak - held : 0;
+    }
 }
 
 /* ---- the process snapshot --------------------------------------------------------------- */

@@ -45,7 +45,7 @@ struct valloc {
     uint16_t *pg; /* 0: reserved; else the Windows protection of the committed page */
 };
 
-static struct valloc *vtab;
+static struct valloc *vtab; /* sorted by base (allocations never overlap) */
 static size_t vn, vcap;
 static pthread_mutex_t vlock = PTHREAD_MUTEX_INITIALIZER;
 /* the thread holds vlock: a fault handler on this thread must not wait for it (aw_vmem_guard_fault) */
@@ -112,13 +112,28 @@ static void *failp(DWORD e)
     return NULL;
 }
 
+/* under vlock: the index of the first allocation whose base is above a */
+static size_t vt_upper(uintptr_t a)
+{
+    size_t lo = 0, hi = vn;
+    while (lo < hi) {
+        size_t m = lo + (hi - lo) / 2;
+        if (vtab[m].base <= a)
+            lo = m + 1;
+        else
+            hi = m;
+    }
+    return lo;
+}
+
 /* under vlock */
 static struct valloc *find_alloc(uintptr_t a)
 {
-    for (size_t i = 0; i < vn; i++)
-        if (a >= vtab[i].base && a < vtab[i].base + vtab[i].npages * PG)
-            return &vtab[i];
-    return NULL;
+    size_t i = vt_upper(a);
+    if (!i)
+        return NULL;
+    struct valloc *v = &vtab[i - 1];
+    return a < v->base + v->npages * PG ? v : NULL;
 }
 
 /* the allocation holding all of [lo, hi), or NULL */
@@ -128,21 +143,34 @@ static struct valloc *find_range(uintptr_t lo, uintptr_t hi)
     return v && hi <= v->base + v->npages * PG ? v : NULL;
 }
 
-static int add_alloc(uintptr_t base, size_t npages, DWORD prot)
+/* under vlock; NULL when out of memory */
+static struct valloc *add_alloc(uintptr_t base, size_t npages, DWORD prot)
 {
     if (vn == vcap) {
         size_t nc = vcap ? vcap * 2 : 64;
         struct valloc *nt = realloc(vtab, nc * sizeof *nt);
         if (!nt)
-            return -1;
+            return NULL;
         vtab = nt;
         vcap = nc;
     }
     uint16_t *pg = calloc(npages, sizeof *pg);
     if (!pg)
-        return -1;
-    vtab[vn++] = (struct valloc){base, npages, prot, pg};
-    return 0;
+        return NULL;
+    size_t i = vt_upper(base);
+    memmove(&vtab[i + 1], &vtab[i], (vn - i) * sizeof *vtab);
+    vtab[i] = (struct valloc){base, npages, prot, pg};
+    vn++;
+    return &vtab[i];
+}
+
+/* under vlock */
+static void del_alloc(struct valloc *v)
+{
+    free(v->pg);
+    size_t i = (size_t)(v - vtab);
+    memmove(v, v + 1, (vn - i - 1) * sizeof *vtab);
+    vn--;
 }
 
 #if AW_X86
@@ -192,16 +220,31 @@ static uintptr_t low_gap(size_t len)
     return cur + len <= LOW_END && cur >= LOW_START ? cur : 0;
 }
 
-static void *reserve_low(size_t len)
+static uintptr_t low_next; /* under vlock: just past the last low reservation */
+static void *reserve_low(size_t len, int prot)
 {
+    size_t span = (len + GRAN - 1) & ~(uintptr_t)(GRAN - 1);
+    if (low_next >= LOW_START && low_next + span <= LOW_END) { /* usually free: no maps scan */
+        void *r = mmap((void *)low_next, len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE,
+                       -1, 0);
+        if (r != MAP_FAILED) {
+            if ((uintptr_t)r == low_next) {
+                low_next += span;
+                return r;
+            }
+            munmap(r, len);
+        }
+    }
     for (int tries = 0; tries < 8; tries++) { /* another thread may take the gap first */
         uintptr_t a = low_gap(len);
         if (!a)
             return NULL;
-        void *r = mmap((void *)a, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+        void *r = mmap((void *)a, len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
         if (r != MAP_FAILED) {
-            if ((uintptr_t)r == a)
+            if ((uintptr_t)r == a) {
+                low_next = a + span;
                 return r;
+            }
             munmap(r, len); /* kernel without MAP_FIXED_NOREPLACE */
             return NULL;
         }
@@ -212,11 +255,22 @@ static void *reserve_low(size_t len)
 }
 #endif
 
-static void *reserve_range(uintptr_t hint, size_t len)
+#if !AW_X86
+/* under vlock: the base of the last reservation. The kernel places mappings top-down, so the
+ * granule-aligned span just below it is usually free: one mmap there, with MAP_FIXED_NOREPLACE,
+ * instead of an over-sized mmap and up to two munmaps to align it. Kept above 4 GB, clear of the
+ * image and the brk heap. */
+static uintptr_t vnext;
+#endif
+
+/* a new mapping of len bytes, GRAN aligned, at hint if nonzero; prot is its protection (PROT_NONE
+ * for a reservation, the committed protection when MEM_COMMIT comes with MEM_RESERVE) */
+static void *reserve_range(uintptr_t hint, size_t len, int prot)
 {
     int fl = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
     if (hint) {
-        void *r = mmap((void *)hint, len, PROT_NONE, fl | MAP_FIXED_NOREPLACE, -1, 0);
+        aw_lowmem_release(hint, len);
+        void *r = mmap((void *)hint, len, prot, fl | MAP_FIXED_NOREPLACE, -1, 0);
         if (r == MAP_FAILED)
             return NULL;
         if ((uintptr_t)r != hint) { /* kernel without MAP_FIXED_NOREPLACE: it treated the hint as advice */
@@ -227,11 +281,26 @@ static void *reserve_range(uintptr_t hint, size_t len)
         return r;
     }
 #if AW_X86
-    void *low = reserve_low(len);
+    void *low = reserve_low(len, prot);
     if (low)
         return low;
+#else
+    size_t span = (len + GRAN - 1) & ~(GRAN - 1);
+    if (vnext > span && vnext - span >= ((uintptr_t)1 << 32)) {
+        uintptr_t a = vnext - span;
+        void *r = mmap((void *)a, len, prot, fl | MAP_FIXED_NOREPLACE, -1, 0);
+        if (r != MAP_FAILED) {
+            if ((uintptr_t)r == a) {
+                vnext = a;
+                return r;
+            }
+            munmap(r, len);
+        }
+    }
 #endif
-    void *r = mmap(NULL, len + GRAN, PROT_NONE, fl, -1, 0);
+    void *r = mmap(NULL, len + GRAN, prot, fl, -1, 0);
+    if (r == MAP_FAILED && aw_lowmem_more(len + GRAN))
+        r = mmap(NULL, len + GRAN, prot, fl, -1, 0);
     if (r == MAP_FAILED)
         return NULL;
     uintptr_t a = ((uintptr_t)r + GRAN - 1) & ~(GRAN - 1);
@@ -240,7 +309,23 @@ static void *reserve_range(uintptr_t hint, size_t len)
     uintptr_t end = a + len, rend = (uintptr_t)r + len + GRAN;
     if (rend > end)
         munmap((void *)end, rend - end);
+#if !AW_X86
+    vnext = a;
+#endif
     return (void *)a;
+}
+
+/* whether every page of [lo, hi) is mapped: mincore fails (ENOMEM) on a hole. Checked in 1 MiB steps. */
+static int range_mapped(uintptr_t lo, uintptr_t hi)
+{
+    unsigned char vec[256];
+    for (uintptr_t p = lo; p < hi;) {
+        uintptr_t n = hi - p < sizeof vec * PG ? hi - p : sizeof vec * PG;
+        if (mincore((void *)p, n, vec) != 0)
+            return 0;
+        p += n;
+    }
+    return 1;
 }
 
 API(kernel32, void *, VirtualAlloc, (void *addr, SIZE_T size, DWORD type, DWORD prot))
@@ -263,14 +348,26 @@ API(kernel32, void *, VirtualAlloc, (void *addr, SIZE_T size, DWORD type, DWORD 
     if (type & MEM_RESET) {
         uintptr_t lo = a & ~(PG - 1), hi = (a + size + PG - 1) & ~(PG - 1);
         struct valloc *v = find_range(lo, hi);
-        int ok = v != NULL;
-        for (uintptr_t p = lo; ok && p < hi; p += PG)
-            ok = v->pg[(p - v->base) / PG] != 0;
-        if (!ok)
-            fail(ERR_INVALID_ADDRESS);
-        else {
-            madvise((void *)lo, hi - lo, MADV_DONTNEED);
-            ret = (void *)lo;
+        if (!v) {
+            /* Not a VirtualAlloc block but a view of a file or of a section (MapViewOfFile, a PE image).
+             * Its contents are no longer of interest, which is all MEM_RESET says, so the reset is
+             * accepted and leaves the view alone: a shared view would lose data if its pages were
+             * dropped. Chromium's discardable memory does this on every shared-memory region it
+             * maps, and its CHECK on a NULL result aborted the renderer. */
+            if (range_mapped(lo, hi))
+                ret = (void *)lo;
+            else
+                fail(ERR_INVALID_ADDRESS);
+        } else {
+            int ok = 1;
+            for (uintptr_t p = lo; ok && p < hi; p += PG)
+                ok = v->pg[(p - v->base) / PG] != 0;
+            if (!ok)
+                fail(ERR_INVALID_ADDRESS);
+            else {
+                madvise((void *)lo, hi - lo, MADV_DONTNEED);
+                ret = (void *)lo;
+            }
         }
         vl_unlock();
         return ret;
@@ -296,27 +393,19 @@ API(kernel32, void *, VirtualAlloc, (void *addr, SIZE_T size, DWORD type, DWORD 
     if (!a)
         end = (size + PG - 1) & ~(PG - 1);
     size_t len = a ? end - base : end;
-    void *r = reserve_range(base, len);
+    /* committed in the same mmap: no mprotect afterwards */
+    void *r = reserve_range(base, len, type & MEM_COMMIT ? up : PROT_NONE);
+    struct valloc *v;
     if (!r) {
         fail(a ? ERR_INVALID_ADDRESS : ERR_NOT_ENOUGH_MEMORY);
-    } else if (add_alloc((uintptr_t)r, len / PG, prot) != 0) {
+    } else if (!(v = add_alloc((uintptr_t)r, len / PG, prot))) {
         munmap(r, len);
         fail(ERR_NOT_ENOUGH_MEMORY);
     } else {
-        struct valloc *v = &vtab[vn - 1];
         ret = r;
-        if (type & MEM_COMMIT) {
-            if (mprotect(r, len, up) != 0) {
-                fail(ERR_NOT_ENOUGH_MEMORY);
-                munmap(r, len);
-                free(v->pg);
-                *v = vtab[--vn];
-                ret = NULL;
-            } else {
-                for (size_t i = 0; i < v->npages; i++)
-                    v->pg[i] = (uint16_t)(prot & 0x7ff);
-            }
-        }
+        if (type & MEM_COMMIT)
+            for (size_t i = 0; i < v->npages; i++)
+                v->pg[i] = (uint16_t)(prot & 0x7ff);
     }
     vl_unlock();
     return ret;
@@ -339,8 +428,11 @@ API(kernel32, BOOL, VirtualFree, (void *addr, SIZE_T size, DWORD type))
             aw_set_last_error(ERR_INVALID_PARAMETER);
         } else {
             munmap((void *)v->base, v->npages * PG);
-            free(v->pg);
-            *v = vtab[--vn];
+#if !AW_X86
+            if (v->base == vnext) /* the newest one: the next reservation reuses its address */
+                vnext = v->base + ((v->npages * PG + GRAN - 1) & ~(GRAN - 1));
+#endif
+            del_alloc(v);
             ok = TRUE;
         }
     } else {
@@ -476,7 +568,8 @@ int aw_vmem_protect(uintptr_t addr, size_t size, DWORD prot, DWORD *old)
 uint16_t *aw_vmem_register(uintptr_t base, size_t npages, DWORD alloc_prot)
 {
     vl_lock();
-    uint16_t *pg = add_alloc(base, npages, alloc_prot) == 0 ? vtab[vn - 1].pg : NULL;
+    struct valloc *v = add_alloc(base, npages, alloc_prot);
+    uint16_t *pg = v ? v->pg : NULL;
     vl_unlock();
     return pg;
 }
@@ -484,12 +577,9 @@ uint16_t *aw_vmem_register(uintptr_t base, size_t npages, DWORD alloc_prot)
 void aw_vmem_unregister(uintptr_t base)
 {
     vl_lock();
-    for (size_t i = 0; i < vn; i++)
-        if (vtab[i].base == base) {
-            free(vtab[i].pg);
-            vtab[i] = vtab[--vn];
-            break;
-        }
+    struct valloc *v = find_alloc(base);
+    if (v && v->base == base)
+        del_alloc(v);
     vl_unlock();
 }
 

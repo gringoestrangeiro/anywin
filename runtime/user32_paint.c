@@ -8,6 +8,7 @@
 #define RDW_ERASE 0x0004
 #define RDW_VALIDATE 0x0008
 #define RDW_NOERASE 0x0020
+#define RDW_NOCHILDREN 0x0040
 #define RDW_ALLCHILDREN 0x0080
 #define RDW_UPDATENOW 0x0100
 #define RDW_ERASENOW 0x0200
@@ -32,8 +33,32 @@ static RECT client_rect(const aw_win *w)
 }
 
 /* ------------------------------------------------------------------ invalidation */
-void aw_invalidate(aw_win *w, const RECT *r, int erase)
+/* the visible children of a window without WS_CLIPCHILDREN, where they meet area (its client coords) */
+static void invalidate_children_rect(aw_win *w, const RECT *area, int erase)
 {
+    if (w->style & WS_CLIPCHILDREN)
+        return;
+    for (HWND c = w->first_child; c;) {
+        aw_win *cw = from(c);
+        if (!cw)
+            break;
+        if (cw->visible) {
+            RECT r = *area, cr = cw->rect;
+            if (r.left < cr.left) r.left = cr.left;
+            if (r.top < cr.top) r.top = cr.top;
+            if (r.right > cr.right) r.right = cr.right;
+            if (r.bottom > cr.bottom) r.bottom = cr.bottom;
+            if (r.left < r.right && r.top < r.bottom) {
+                RECT local = {r.left - cr.left, r.top - cr.top, r.right - cr.left, r.bottom - cr.top};
+                aw_invalidate(cw, &local, erase);
+            }
+        }
+        c = cw->next_sib;
+    }
+}
+static void invalidate_self(aw_win *w, const RECT *r, int erase, RECT *done)
+{
+    memset(done, 0, sizeof *done);
     if (!w || w->destroyed)
         return;
     RECT cr = client_rect(w), rc;
@@ -51,6 +76,17 @@ void aw_invalidate(aw_win *w, const RECT *r, int erase)
     rgn_union_rect(&w->update, &rc);
     if (erase)
         w->erase_pending = 1;
+    *done = rc;
+}
+
+/* As on Windows, invalidating a window without WS_CLIPCHILDREN also invalidates its children there:
+ * the window paints over them, so they paint again after it. Painting alone invalidates nothing. */
+void aw_invalidate(aw_win *w, const RECT *r, int erase)
+{
+    RECT rc;
+    invalidate_self(w, r, erase, &rc);
+    if (rc.left < rc.right && rc.top < rc.bottom)
+        invalidate_children_rect(w, &rc, erase);
 }
 
 void aw_invalidate_rgn(aw_win *w, const aw_region *r, int erase)
@@ -117,34 +153,133 @@ void aw_paint_now(aw_win *w)
     }
 }
 
-/* A parent painted over `area` (its client coords) without WS_CLIPCHILDREN has overwritten the
- * children there: they repaint as well (their own update regions), as on Windows. */
-void aw_invalidate_children_in(aw_win *w, const aw_region *area)
+/* ------------------------------------------------------------------ scrolling */
+extern BOOL WINAPI __aw_user32_HideCaret(HWND);
+extern BOOL WINAPI __aw_user32_ShowCaret(HWND);
+
+/* Copies the pixels of region dst (surface coords) from (x - dx, y - dy). */
+static void move_pixels(aw_surface *s, const aw_region *dst, int dx, int dy)
 {
-    if (!w || !area || (w->style & WS_CLIPCHILDREN))
+    if (rgn_is_empty(dst))
         return;
-    for (HWND c = w->first_child; c;) {
-        aw_win *cw = from(c);
-        if (!cw)
-            break;
-        if (cw->visible) {
-            for (int i = 0; i < area->n; i++) {
-                RECT r = area->r[i], cr = cw->rect, local;
-                if (r.left < cr.left) r.left = cr.left;
-                if (r.top < cr.top) r.top = cr.top;
-                if (r.right > cr.right) r.right = cr.right;
-                if (r.bottom > cr.bottom) r.bottom = cr.bottom;
-                if (r.left >= r.right || r.top >= r.bottom)
-                    continue;
-                local.left = r.left - cr.left;
-                local.top = r.top - cr.top;
-                local.right = r.right - cr.left;
-                local.bottom = r.bottom - cr.top;
-                aw_invalidate(cw, &local, 0);
-            }
-        }
-        c = cw->next_sib;
+    RECT bb;
+    rgn_bbox(dst, &bb);
+    size_t w = (size_t)(bb.right - bb.left), h = (size_t)(bb.bottom - bb.top);
+    uint32_t *tmp = malloc(w * h * sizeof *tmp); /* source and destination overlap */
+    if (!tmp)
+        return;
+    for (int y = bb.top; y < bb.bottom; y++) {
+        int sy = y - dy;
+        if (sy < 0 || sy >= s->h)
+            continue;
+        for (int x = bb.left; x < bb.right; x++)
+            if (x - dx >= 0 && x - dx < s->w)
+                tmp[(size_t)(y - bb.top) * w + (x - bb.left)] = surface_row(s, sy)[x - dx];
     }
+    for (int i = 0; i < dst->n; i++) {
+        RECT r = dst->r[i];
+        for (int y = r.top; y < r.bottom; y++)
+            memcpy(surface_row(s, y) + r.left, tmp + (size_t)(y - bb.top) * w + (r.left - bb.left),
+                   (size_t)(r.right - r.left) * sizeof *tmp);
+        surface_mark_dirty(s, &r);
+    }
+    free(tmp);
+}
+
+/* ScrollWindow: moves the pixels of `scroll` (client coords; NULL: the whole client area, and then the
+ * child windows move too) by (dx, dy), clipped to `clip`, and invalidates with erase what the copy
+ * could not provide. A pending update area moves with its content. */
+API(user32, BOOL, ScrollWindow, (HWND h, int dx, int dy, const RECT *scroll, const RECT *clip))
+{
+    aw_win *w = from(h);
+    if (!w) {
+        aw_set_last_error(ERR_INVALID_WINDOW);
+        return FALSE;
+    }
+    if (!dx && !dy)
+        return TRUE;
+    RECT cr = client_rect(w);
+    aw_region src, cl, inv, stale;
+    rgn_init(&src);
+    rgn_init(&cl);
+    rgn_init(&inv);
+    rgn_init(&stale);
+    rgn_set_rect(&src, &cr);
+    if (scroll)
+        rgn_intersect_rect(&src, scroll);
+    rgn_set_rect(&cl, &cr);
+    if (clip)
+        rgn_intersect_rect(&cl, clip);
+    /* the area that loses its content or receives other content */
+    rgn_copy(&inv, &src);
+    rgn_offset(&inv, dx, dy);
+    rgn_union(&inv, &src);
+    rgn_intersect(&inv, &cl);
+    rgn_copy(&stale, &w->update);
+    rgn_intersect(&stale, &src);
+
+    BOOL caret = __aw_user32_HideCaret(h);
+    aw_win *top = aw_top_ancestor(w);
+    if (top && top->surf && aw_is_visible(w)) {
+        aw_region vis, good, from_rgn;
+        rgn_init(&vis);
+        rgn_init(&good);
+        rgn_init(&from_rgn);
+        int ox, oy;
+        aw_win_client_origin(w, &ox, &oy);
+        aw_visible_region(w, &vis);
+        if (scroll) /* the children stay where they are: their pixels are not content to move */
+            for (HWND c = w->first_child; c;) {
+                aw_win *cw = from(c);
+                if (!cw)
+                    break;
+                if (cw->visible) {
+                    RECT r = {cw->rect.left + ox, cw->rect.top + oy, cw->rect.right + ox, cw->rect.bottom + oy};
+                    rgn_subtract_rect(&vis, &r);
+                }
+                c = cw->next_sib;
+            }
+        /* destination pixels whose source is visible and painted */
+        rgn_copy(&from_rgn, &src);
+        rgn_subtract(&from_rgn, &stale);
+        rgn_offset(&from_rgn, ox, oy);
+        rgn_intersect(&from_rgn, &vis);
+        rgn_offset(&from_rgn, dx, dy);
+        rgn_copy(&good, &cl);
+        rgn_offset(&good, ox, oy);
+        rgn_intersect(&good, &vis);
+        rgn_intersect(&good, &from_rgn);
+        move_pixels(top->surf, &good, dx, dy);
+        rgn_offset(&good, -ox, -oy);
+        rgn_subtract(&inv, &good);
+        for (int i = 0; i < good.n; i++) /* the pixels moved over any child there */
+            invalidate_children_rect(w, &good.r[i], 0);
+        rgn_free(&vis);
+        rgn_free(&good);
+        rgn_free(&from_rgn);
+    }
+    rgn_offset(&stale, dx, dy);
+    rgn_intersect(&stale, &cl);
+    rgn_union(&inv, &stale);
+    aw_invalidate_rgn(w, &inv, 1);
+    rgn_free(&src);
+    rgn_free(&cl);
+    rgn_free(&inv);
+    rgn_free(&stale);
+
+    if (!scroll)
+        for (HWND c = w->first_child; c;) {
+            aw_win *cw = from(c);
+            if (!cw)
+                break;
+            HWND next = cw->next_sib;
+            /* SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE */
+            __aw_user32_SetWindowPos(c, NULL, cw->rect.left + dx, cw->rect.top + dy, 0, 0, 0x0001 | 0x0004 | 0x0010);
+            c = next;
+        }
+    if (caret)
+        __aw_user32_ShowCaret(h);
+    return TRUE;
 }
 
 /* ------------------------------------------------------------------ DCs */
@@ -396,8 +531,14 @@ API(user32, BOOL, RedrawWindow, (HWND h, const RECT *r, HRGN rgn, UINT flags))
         return FALSE;
     if (flags & RDW_VALIDATE)
         validate(w, r);
-    if (flags & RDW_INVALIDATE)
-        aw_invalidate(w, r, (flags & RDW_NOERASE) ? 0 : (flags & RDW_ERASE) ? 1 : 0);
+    if (flags & RDW_INVALIDATE) {
+        int erase = (flags & RDW_NOERASE) ? 0 : (flags & RDW_ERASE) ? 1 : 0;
+        RECT done;
+        if (flags & RDW_NOCHILDREN)
+            invalidate_self(w, r, erase, &done);
+        else
+            aw_invalidate(w, r, erase);
+    }
     if (flags & RDW_ALLCHILDREN)
         redraw_children(w, r, (flags & RDW_NOERASE) ? 0 : 1);
     if (flags & (RDW_UPDATENOW | RDW_ERASENOW)) {

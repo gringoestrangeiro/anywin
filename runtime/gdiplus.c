@@ -1315,6 +1315,21 @@ API(gdiplus, int, GdipDeleteGraphics, (gp_graphics *graphics))
     return GPS_OK;
 }
 
+/* Fonts, paths, matrices, pens and string formats are not implemented: nothing here creates one, so
+ * whatever pointer reaches these destructors is not a live object (InvalidParameter, as for NULL). */
+#define DELETE_NEVER_CREATED(name)                                                                         \
+    API(gdiplus, int, name, (void *object))                                                                \
+    {                                                                                                      \
+        (void)object;                                                                                      \
+        NEED_INIT();                                                                                       \
+        return GPS_INVALID;                                                                                \
+    }
+DELETE_NEVER_CREATED(GdipDeleteFont)
+DELETE_NEVER_CREATED(GdipDeletePath)
+DELETE_NEVER_CREATED(GdipDeleteMatrix)
+DELETE_NEVER_CREATED(GdipDeletePen)
+DELETE_NEVER_CREATED(GdipDeleteStringFormat)
+
 API(gdiplus, int, GdipDisposeImage, (gp_image *image))
 {
     NEED_INIT();

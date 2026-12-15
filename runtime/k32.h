@@ -9,6 +9,14 @@
 
 /* ---- sync.c services (defined in sync.c) ----------------------------- */
 aw_object *aw_object_new(int type);
+int aw_handle_install(HANDLE h, aw_object *o);
+int aw_handle_list_inheritable(HANDLE *out, int max);
+void aw_handle_inherit_init(void); /* k32_proc.c: handles inherited from the parent */
+int aw_child_duplicate_handle(HANDLE target, HANDLE src, DWORD access, BOOL inherit, DWORD options, HANDLE *out);
+int aw_child_export_handle(HANDLE source, HANDLE src, DWORD access, BOOL inherit, DWORD options, HANDLE *out);
+int aw_child_close_handle(HANDLE source, HANDLE src);
+int aw_process_is_self(HANDLE h);
+int aw_process_is_child(HANDLE h);
 int *aw_obj_inherit(aw_object *o);
 int aw_obj_fd(aw_object *o);
 void aw_obj_set_fd(aw_object *o, int fd);
@@ -16,12 +24,14 @@ int aw_obj_type(aw_object *o);
 void **aw_obj_ext(aw_object *o);
 char **aw_obj_path(aw_object *o);
 int *aw_obj_image(aw_object *o);
+DWORD *aw_obj_access(aw_object *o);
 DWORD aw_locale_canonical(DWORD lcid);          /* k32_localedata.c: 0x0409 / 0x0009 / 0x007F, 0 if unknown */
 DWORD aw_locale_from_name(const WCHAR *name);    /* k32_localedata.c: canonical LCID of a locale name */
 int aw_locale_info(DWORD lcid, DWORD type, WCHAR *buf, int cch); /* k32_localedata.c */
 WCHAR aw_nls_upper(WCHAR c);                     /* k32_locale.c: the case folding of CompareString */                /* H_MAPPING: a SEC_IMAGE mapping */
 uint64_t aw_image_mapping_size(int fd);          /* k32_mapimage.c: SizeOfImage, 0 when no PE image */
 void *aw_image_view(int fd, void *want, size_t *len); /* k32_mapimage.c: an image view */
+void *aw_image_data_view(int fd, size_t *len);        /* the same, unrelocated, to be read only */
 int *aw_obj_delete_on_close(aw_object *o);
 int *aw_obj_console(aw_object *o);
 void aw_obj_reset(aw_object *o);           /* clear the signaled state (timers) */
@@ -40,6 +50,9 @@ void aw_find_release(void *state);        /* file.c: frees a FindFirstFile state
 int aw_dirwatch_cancel(aw_object *o, void *ov); /* k32_dirwatch.c: CancelIo(Ex) of a pending ReadDirectoryChangesW */
 void aw_dirwatch_release(aw_object *o);   /* k32_dirwatch.c: stops ReadDirectoryChangesW state of a closing handle */
 int aw_pipe_cancel(aw_object *o, void *ov);  /* k32_pipe.c: CancelIo(Ex) of a pending overlapped ConnectNamedPipe */
+BOOL WINAPI aw_fileov_io(HANDLE h, aw_object *o, int write, void *buf, DWORD n, DWORD *transferred, void *ov);
+int aw_fileov_cancel(aw_object *o, void *ov); /* k32_fileov.c: CancelIo(Ex) of a pending ReadFile/WriteFile */
+void aw_fileov_release(aw_object *o);
 void aw_pipe_release(aw_object *o);          /* k32_pipe.c: ends a pending connect, forgets a closing server instance */
 void aw_dirscan_release(aw_object *o);    /* k32_fileinfo.c: drops the directory scan of a closing handle */
 /* k32_fileinfo.c: the directory scan of a handle, in an NT FILE_INFORMATION_CLASS layout (see there) */
@@ -53,6 +66,7 @@ int aw_apc_run(DWORD tid);                /* run the APCs queued for the calling
 
 /* ---- kernel32.c services --------------------------------------------- */
 extern char aw_exe_unix[4096], aw_exe_win[4096];
+extern char aw_image_path_unix[4096]; /* the PE file a bundled child program runs as, else empty */
 extern char aw_curdir_win[4096];          /* current directory as a Windows path, taken at startup */
 void aw_init_environment(void);
 HANDLE aw_std_handle(int which);          /* 0 in, 1 out, 2 err */
@@ -103,6 +117,19 @@ void aw_iocp_dissociate(HANDLE file);
 /* Fills OVERLAPPED.Internal/.InternalHigh, sets its event and queues a packet on the completion port
  * the handle is associated with (none: only the event is signalled). */
 void aw_iocp_complete(HANDLE file, void *ov, uint32_t status, uint64_t bytes);
+DWORD aw_ntstatus_to_win(uint32_t status);
 int aw_iocp_skip_success(HANDLE file); /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS is in effect */
+
+/* ---- k32_lowmem.c: low addresses for images without ASLR ------------------------------- */
+int aw_lowmem_more(size_t size);      /* low memory ran out: make room above it (1: try again) */
+void aw_lowmem_release(uintptr_t addr, size_t size); /* the program asks for this address */
+int aw_lowmem_reserved_range(uintptr_t addr, uintptr_t *end); /* 1: addr is free to the program */
+uint64_t aw_lowmem_reserved_bytes(void);
+
+/* ---- k32_heap.c: heap blocks that keep the requested size; plain C blocks otherwise ------ */
+void *aw_heap_new(size_t n, int zero);
+void *aw_heap_resize(void *p, size_t n, int zero); /* p non-NULL */
+int aw_heap_resize_in_place(void *p, size_t n, int zero);
+size_t aw_heap_size(const void *p);
 
 #endif

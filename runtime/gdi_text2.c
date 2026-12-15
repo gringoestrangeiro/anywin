@@ -255,6 +255,31 @@ API(gdi32, BOOL, GetTextExtentExPointA,
     return TRUE;
 }
 
+/* dx and fit count UTF-16 units.  With fit, only the units within max_ext get a dx entry */
+API(gdi32, BOOL, GetTextExtentExPointW,
+    (HDC hdc, LPCWSTR s, int c, int max_ext, INT *fit, INT *dx, SIZE *sz))
+{
+    aw_font *f = dc_font_of(hdc);
+    if (!f || !sz || c < 0 || (c && !s)) {
+        aw_set_last_error(AW_ERROR_INVALID_PARAMETER_87);
+        return FALSE;
+    }
+    int cum = 0, nfit = 0;
+    for (int i = 0, k; i < c; i += k) {
+        cum += adv_of(f, cp_at(s, c, i, &k));
+        if (fit && cum > max_ext)
+            continue;
+        nfit = i + k;
+        for (int j = 0; dx && j < k; j++)
+            dx[i + j] = cum;
+    }
+    if (fit)
+        *fit = nfit;
+    sz->cx = cum;
+    sz->cy = font_metrics(f)->height;
+    return TRUE;
+}
+
 API(gdi32, BOOL, ExtTextOutA,
     (HDC hdc, int x, int y, UINT options, const RECT *rc, LPCSTR s, UINT c, const INT *dx))
 {

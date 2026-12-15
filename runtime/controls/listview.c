@@ -6,7 +6,9 @@
  *    checks the model directly;
  *  - the view (geometry, painting, mouse/keyboard, scrolling, LVM_* messages, notifications).
  * Column data (text, width, format, order) lives in the SysHeader32 child (header.c); this file
- * reads it through aw_hdr_* and changes it with HDM_* messages, as Windows does. */
+ * reads it through aw_hdr_* and changes it with HDM_* messages, as Windows does. The details view
+ * draws each item's image from the small image list (LVSIL_SMALL) before the column 0 text, the
+ * rows being at least as high as those images; the other views draw no images. */
 #include "ctl.h"
 #include <stdlib.h>
 #include <string.h>
@@ -694,9 +696,23 @@ static int lv_hdr_height(struct lv *lv)
     return aw_hdr_height(lv->header);
 }
 
+/* the details view draws the item's image from the small image list (LVSIL_SMALL) before the
+ * column 0 text; 0 when there is no such list */
+static int lv_small_icon_w(struct lv *lv, int *cy)
+{
+    int cx = 0, h = 0;
+    if (lv->view != AW_LV_VIEW_DETAILS || !ctl_il_size((HIMAGELIST)lv->imagelists[1], &cx, &h))
+        return 0;
+    if (cy)
+        *cy = h;
+    return cx;
+}
+
 static int lv_row_height(struct lv *lv)
 {
-    int h = ctl_font_height(lv->hwnd) + 3;
+    int h = ctl_font_height(lv->hwnd) + 3, icy = 0;
+    if (lv_small_icon_w(lv, &icy) && icy + 1 > h)
+        h = icy + 1;
     return h < 16 ? 16 : h;
 }
 
@@ -1148,6 +1164,8 @@ static void lv_paint_cell_text(struct lv *lv, lv_pc *pc, int idx, int col, const
         align = lv_dt_align(aw_hdr_fmt(lv->header, col));
         if (col == 0 && (lv->exstyle & LVS_EX_CHECKBOXES))
             inset = LV_CHECK_IN;
+        if (col == 0 && lv_small_icon_w(lv, NULL))
+            inset += lv_small_icon_w(lv, NULL) + 2;
     } else {
         align = lv->view == AW_LV_VIEW_ICON ? DT_CENTER : DT_LEFT;
     }
@@ -1209,6 +1227,11 @@ static void lv_paint_row(struct lv *lv, lv_pc *pc, const lv_geo *g, int i, int n
             if (col == 0 && (lv->exstyle & LVS_EX_CHECKBOXES))
                 lv_draw_check(pc, cell.left + 4, cell.top + (cell.bottom - cell.top - LV_CHECK_W) / 2,
                               ((r->state & LVIS_STATEIMAGEMASK) >> 12) == 2);
+            int icy = 0, icx = col == 0 ? lv_small_icon_w(lv, &icy) : 0;
+            if (icx && r->image >= 0)
+                ctl_il_draw((HIMAGELIST)lv->imagelists[1], r->image, pc->hdc,
+                            cell.left + 2 + ((lv->exstyle & LVS_EX_CHECKBOXES) ? LV_CHECK_IN : 0),
+                            cell.top + (cell.bottom - cell.top - icy) / 2, 0);
             lv_paint_cell_text(lv, pc, i, col, &cell, cfg);
         }
         if (lv->exstyle & LVS_EX_GRIDLINES)
@@ -1743,6 +1766,8 @@ static int lv_autosize_width(struct lv *lv, int col, int use_header)
     w += 2 * LV_PAD;
     if (col == 0 && (lv->exstyle & LVS_EX_CHECKBOXES))
         w += LV_CHECK_IN;
+    if (col == 0 && lv_small_icon_w(lv, NULL))
+        w += lv_small_icon_w(lv, NULL) + 2;
     return w;
 }
 
@@ -2410,6 +2435,7 @@ static LRESULT lv_lvm(struct lv *lv, UINT msg, WPARAM wp, LPARAM lp, int *handle
             old = lv->imagelists[t];
             lv->imagelists[t] = (HANDLE)lp;
         }
+        lv_layout_changed(lv); /* the small list sets the details row height */
         __aw_user32_InvalidateRect(lv->hwnd, NULL, TRUE);
         return (LRESULT)(intptr_t)old;
     }

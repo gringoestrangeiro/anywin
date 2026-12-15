@@ -1,4 +1,5 @@
-/* anywin user32: LoadStringA / LoadStringW over the string tables (RT_STRING) of an embedded module.
+/* anywin user32: LoadStringA / LoadStringW over the string tables (RT_STRING) of an embedded module,
+ * and the character functions (CharUpper, CharLower, CharNext).
  *
  * String id N lives in resource block (N >> 4) + 1, which holds 16 strings, each a 16-bit length
  * followed by that many UTF-16 characters (no terminator).  hInstance NULL is the program; a module
@@ -88,11 +89,117 @@ API(user32, int, LoadStringA, (HINSTANCE mod, UINT id, char *buf, int cch))
 #define LCMAP_LOWERCASE_ 0x00000100u
 extern int WINAPI __aw_kernel32_LCMapStringW(DWORD lcid, DWORD flags, const WCHAR *src, int srclen, WCHAR *dst,
                                              int dstlen);
+#define LCMAP_UPPERCASE_ 0x00000200u
+
+static void map_case_w(WCHAR *s, size_t len, DWORD how)
+{
+    if (len && len <= 0x7fffffffu)
+        __aw_kernel32_LCMapStringW(LCID_EN_US_, how, s, (int)len, s, (int)len);
+}
+
+/* The runtime's ANSI strings are UTF-8: characters are mapped one by one, in place. A mapping whose
+ * UTF-8 form has another length is left alone, and so is anything outside the BMP. */
+static void map_case_u8(char *str, size_t len, DWORD how)
+{
+    unsigned char *s = (unsigned char *)str;
+    for (size_t i = 0; i < len;) {
+        unsigned c = s[i];
+        int n = c < 0x80 ? 1 : (c & 0xe0) == 0xc0 ? 2 : (c & 0xf0) == 0xe0 ? 3 : 0;
+        if (!n || i + n > len) {
+            i++;
+            continue;
+        }
+        if (n > 1) {
+            c &= n == 2 ? 0x1f : 0x0f;
+            int k = 1;
+            while (k < n && (s[i + k] & 0xc0) == 0x80)
+                c = c << 6 | (s[i + k++] & 0x3f);
+            if (k < n) {
+                i++;
+                continue;
+            }
+        }
+        WCHAR w = (WCHAR)c;
+        map_case_w(&w, 1, how);
+        if ((w < 0x80 ? 1 : w < 0x800 ? 2 : 3) == n) {
+            if (n == 1) {
+                s[i] = (unsigned char)w;
+            } else if (n == 2) {
+                s[i] = (unsigned char)(0xc0 | w >> 6);
+                s[i + 1] = (unsigned char)(0x80 | (w & 0x3f));
+            } else {
+                s[i] = (unsigned char)(0xe0 | w >> 12);
+                s[i + 1] = (unsigned char)(0x80 | ((w >> 6) & 0x3f));
+                s[i + 2] = (unsigned char)(0x80 | (w & 0x3f));
+            }
+        }
+        i += n;
+    }
+}
+
+/* CharUpper / CharLower: an argument whose high part is zero is a single character, returned
+ * converted; otherwise it is a string, converted in place and returned. */
+static WCHAR *char_case_w(WCHAR *s, DWORD how)
+{
+    if (IS_INTRESOURCE(s)) {
+        WCHAR c = (WCHAR)(uintptr_t)s;
+        map_case_w(&c, 1, how);
+        return (WCHAR *)(uintptr_t)c;
+    }
+    size_t n = 0;
+    while (s[n])
+        n++;
+    map_case_w(s, n, how);
+    return s;
+}
+
+static char *char_case_a(char *s, DWORD how)
+{
+    if (IS_INTRESOURCE(s)) {
+        unsigned v = (unsigned)(uintptr_t)s;
+        char c = (char)v;
+        if (v < 0x80) /* a byte above ASCII is only part of a UTF-8 character */
+            map_case_u8(&c, 1, how);
+        return v < 0x80 ? (char *)(uintptr_t)(unsigned char)c : s;
+    }
+    map_case_u8(s, strlen(s), how);
+    return s;
+}
+
+API(user32, WCHAR *, CharUpperW, (WCHAR *s)) { return char_case_w(s, LCMAP_UPPERCASE_); }
+API(user32, WCHAR *, CharLowerW, (WCHAR *s)) { return char_case_w(s, LCMAP_LOWERCASE_); }
+API(user32, char *, CharUpperA, (char *s)) { return char_case_a(s, LCMAP_UPPERCASE_); }
+API(user32, char *, CharLowerA, (char *s)) { return char_case_a(s, LCMAP_LOWERCASE_); }
+
 API(user32, DWORD, CharLowerBuffW, (WCHAR *s, DWORD len))
 {
     if (!s || !len || len > 0x7fffffffu)
         return 0;
-    __aw_kernel32_LCMapStringW(LCID_EN_US_, LCMAP_LOWERCASE_, s, (int)len, s, (int)len);
+    map_case_w(s, len, LCMAP_LOWERCASE_);
+    return len;
+}
+
+API(user32, DWORD, CharUpperBuffW, (WCHAR *s, DWORD len))
+{
+    if (!s || !len || len > 0x7fffffffu)
+        return 0;
+    map_case_w(s, len, LCMAP_UPPERCASE_);
+    return len;
+}
+
+API(user32, DWORD, CharLowerBuffA, (char *s, DWORD len))
+{
+    if (!s || !len || len > 0x7fffffffu)
+        return 0;
+    map_case_u8(s, len, LCMAP_LOWERCASE_);
+    return len;
+}
+
+API(user32, DWORD, CharUpperBuffA, (char *s, DWORD len))
+{
+    if (!s || !len || len > 0x7fffffffu)
+        return 0;
+    map_case_u8(s, len, LCMAP_UPPERCASE_);
     return len;
 }
 

@@ -16,6 +16,11 @@ const aw_module *aw_mod_get(int i);
 int aw_mod_find_name(const char *name);     /* "foo", "foo.dll", "C:\\x\\Foo.DLL": basename, case-insensitive */
 int aw_mod_find_addr(uint64_t addr);         /* module whose [base, base+size) contains addr */
 int aw_mod_find_handle(const void *h);       /* module whose base == h */
+/* the image whose resources h names (NULL: the exe), embedded or loaded as data; else NULL */
+const uint8_t *aw_resource_image(const void *h);
+/* the resource directory of such an image and its end, read as the image's own header says (a data
+ * file may be of the other bitness); NULL without one */
+const uint8_t *aw_resource_dir(const uint8_t *image, const uint8_t **end);
 
 /* startup and process/thread lifetime (modules.c, called from start.c and sync.c) */
 void aw_modules_init(void);                  /* before the main thread's TEB: TLS indices */
@@ -47,4 +52,7 @@ void aw_kusd_init(void);                     /* startup: reserves the page at 0x
 int aw_kusd_fault(const void *addr);         /* fault handler: 1 when a first read was served */
 void **aw_teb_tls_array(void);              /* start.c: this thread's ThreadLocalStoragePointer */
 
+/* CreateProcess could not start path: if it is a Windows program (not relinked into this one with
+ * --program), says so and returns 1 */
+int aw_report_unbundled_program(const char *path);
 #endif

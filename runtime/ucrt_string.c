@@ -524,6 +524,10 @@ static void tab_init(void)
         wctype_tab[c + 1] = (unsigned short)wbits(c);
     }
 }
+/* msvcrt also exports the table pointer as data */
+APIDATA(msvcrt, const unsigned short *, _pctype) = ctype_tab + 1;
+__attribute__((constructor)) static void pctype_init(void) { pthread_once(&tab_once, tab_init); }
+
 API(msvcrt, const unsigned short *, __pctype_func, (void))
 {
     pthread_once(&tab_once, tab_init);

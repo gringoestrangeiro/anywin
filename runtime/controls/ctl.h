@@ -156,6 +156,7 @@ AWU(int, MessageBoxW, (HWND, LPCWSTR, LPCWSTR, UINT))
 AWU(HANDLE, LoadImageW, (HINSTANCE, LPCWSTR, UINT, int, int, UINT))
 AWU(int, LoadStringW, (HINSTANCE, UINT, LPWSTR, int))
 AWU(BOOL, DrawIconEx, (HDC, int, int, HICON, int, int, UINT, HBRUSH, UINT))
+AWU(BOOL, DestroyIcon, (HICON))
 AWU(BOOL, SetScrollInfo, (HWND, int, const SCROLLINFO *, BOOL))
 AWU(BOOL, GetScrollInfo, (HWND, int, SCROLLINFO *))
 AWU(int, SetScrollPos, (HWND, int, int, BOOL))
@@ -1988,7 +1989,7 @@ typedef struct {
     int idCommand;
     BYTE fsState;
     BYTE fsStyle;
-    BYTE bReserved[6];
+    BYTE bReserved[sizeof(void *) == 8 ? 6 : 2]; /* 32 bytes on x64, 20 on x86 */
     DWORD_PTR dwData;
     INT_PTR iString;
 } TBBUTTON;
@@ -2241,6 +2242,25 @@ LRESULT WINAPI aw_dtp_proc(HWND, UINT, WPARAM, LPARAM);
 LRESULT WINAPI aw_monthcal_proc(HWND, UINT, WPARAM, LPARAM);
 LRESULT WINAPI aw_richedit_proc(HWND, UINT, WPARAM, LPARAM);
 LRESULT WINAPI aw_hotkey_proc(HWND, UINT, WPARAM, LPARAM);
+
+/* image lists (imagelist.c) for the controls that draw them */
+#define AWC(ret, name, args) extern ret WINAPI __aw_comctl32_##name args;
+AWC(HIMAGELIST, ImageList_Create, (int, int, UINT, int, int))
+AWC(BOOL, ImageList_Destroy, (HIMAGELIST))
+AWC(int, ImageList_GetImageCount, (HIMAGELIST))
+AWC(int, ImageList_Add, (HIMAGELIST, HBITMAP, HBITMAP))
+AWC(int, ImageList_AddMasked, (HIMAGELIST, HBITMAP, COLORREF))
+AWC(int, ImageList_ReplaceIcon, (HIMAGELIST, int, HICON))
+AWC(BOOL, ImageList_Remove, (HIMAGELIST, int))
+AWC(BOOL, ImageList_SetImageCount, (HIMAGELIST, UINT))
+AWC(BOOL, ImageList_GetIconSize, (HIMAGELIST, int *, int *))
+AWC(BOOL, ImageList_SetIconSize, (HIMAGELIST, int, int))
+AWC(BOOL, ImageList_Draw, (HIMAGELIST, int, HDC, int, int, UINT))
+/* draws image i at (x,y) transparently; disabled: grayed and faded, as a disabled toolbar button.
+ * FALSE when the list or the index is not valid */
+BOOL ctl_il_draw(HIMAGELIST h, int i, HDC hdc, int x, int y, int disabled);
+/* the image size of a valid list, else FALSE (cx, cy untouched) */
+BOOL ctl_il_size(HIMAGELIST h, int *cx, int *cy);
 
 /* listview helpers used by header.c (same package) */
 typedef struct lv lv_t;

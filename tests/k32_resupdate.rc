@@ -1,0 +1,6 @@
+/* Resources already in the image that tests/k32_resupdate_probe.c rewrites with UpdateResource. */
+#include <windows.h>
+
+RCKEEP RCDATA { "kept-resource-data\0" }
+7 RCDATA { "seven\0" }
+STRINGTABLE { 1, "string one" }

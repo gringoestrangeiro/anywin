@@ -18,13 +18,9 @@ API(kernel32, HANDLE, GetProcessHeap, (void)) { return aw_process_heap(); }
 API(kernel32, LPVOID, HeapAlloc, (HANDLE heap, DWORD flags, SIZE_T size))
 {
     (void)heap;
-    void *p = malloc(size ? size : 1);
-    if (!p) {
+    void *p = aw_heap_new(size, (flags & HEAP_ZERO_MEMORY) != 0);
+    if (!p)
         aw_set_last_error(8); /* ERROR_NOT_ENOUGH_MEMORY */
-        return NULL;
-    }
-    if (flags & HEAP_ZERO_MEMORY)
-        memset(p, 0, size);
     return p;
 }
 
@@ -41,14 +37,14 @@ API(kernel32, LPVOID, HeapReAlloc, (HANDLE heap, DWORD flags, LPVOID mem, SIZE_T
     (void)heap;
     if (!mem)
         return __aw_kernel32_HeapAlloc(heap, flags, size);
-    size_t old = malloc_usable_size(mem);
-    void *p = realloc(mem, size ? size : 1);
-    if (!p) {
+    int zero = (flags & HEAP_ZERO_MEMORY) != 0;
+    void *p;
+    if (flags & 0x10) /* HEAP_REALLOC_IN_PLACE_ONLY */
+        p = aw_heap_resize_in_place(mem, size, zero) ? mem : NULL;
+    else
+        p = aw_heap_resize(mem, size, zero);
+    if (!p)
         aw_set_last_error(8);
-        return NULL;
-    }
-    if ((flags & HEAP_ZERO_MEMORY) && size > old)
-        memset((char *)p + old, 0, size - old);
     return p;
 }
 
@@ -120,6 +116,37 @@ API(kernel32, BOOL, WriteConsoleW, (HANDLE h, const WCHAR *buf, DWORD n, DWORD *
     if (written)
         *written = n;
     return done == len ? TRUE : (aw_set_last_error(aw_errno_to_win(errno)), FALSE);
+}
+
+/* the ANSI form: like every byte written to the console here, passed through unconverted */
+API(kernel32, BOOL, WriteConsoleA, (HANDLE h, const char *buf, DWORD n, DWORD *written, void *reserved))
+{
+    (void)reserved;
+    if (written)
+        *written = 0;
+    int fd = aw_handle_fd(h);
+    if (fd < 0) {
+        aw_set_last_error(6);
+        return FALSE;
+    }
+    if (!buf && n) {
+        aw_set_last_error(998); /* ERROR_NOACCESS */
+        return FALSE;
+    }
+    DWORD done = 0;
+    while (done < n) {
+        ssize_t w = write(fd, buf + done, n - done);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            aw_set_last_error(aw_errno_to_win(errno));
+            return FALSE;
+        }
+        done += (DWORD)w;
+    }
+    if (written)
+        *written = n;
+    return TRUE;
 }
 
 /* ntdll!NtWriteFile(handle, event, apc, apc_ctx, IO_STATUS_BLOCK*, buf, len, offset, key) */

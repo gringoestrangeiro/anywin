@@ -686,6 +686,41 @@ API(oleaut32, HRESULT, VariantChangeType, (void *dest, const void *src, WORD fla
     return S_OK;
 }
 
+/* DISPPARAMS holds the arguments last first; a position past them names a named argument's DISPID.
+ * The argument is converted to vt_target in `result`; *arg_err gets the rgvarg index of one that
+ * cannot be converted. */
+#define DISP_E_PARAMNOTFOUND ((HRESULT)0x80020004u)
+
+typedef struct {
+    uint8_t *rgvarg;
+    LONG *rgdispidNamedArgs;
+    UINT cArgs, cNamedArgs;
+} DISPPARAMS_L;
+
+API(oleaut32, HRESULT, DispGetParam, (const DISPPARAMS_L *params, UINT position, WORD vt_target, void *result,
+                                      UINT *arg_err))
+{
+    if (!params || !result)
+        return E_INVALIDARG;
+    UINT pos;
+    if (position < params->cArgs) {
+        pos = params->cArgs - position - 1;
+    } else {
+        for (pos = 0; pos < params->cNamedArgs; pos++)
+            if ((UINT)params->rgdispidNamedArgs[pos] == position)
+                break;
+        if (pos == params->cNamedArgs)
+            return DISP_E_PARAMNOTFOUND;
+    }
+    const uint8_t *arg = params->rgvarg + (size_t)pos * AW_VARIANT_SIZE;
+    if (*(const uint16_t *)arg == (VT_BYREF | VT_VARIANT) && *(const uint8_t *const *)(arg + 8))
+        arg = *(const uint8_t *const *)(arg + 8);
+    HRESULT hr = __aw_oleaut32_VariantChangeType(result, arg, 0, vt_target);
+    if (hr == DISP_E_TYPEMISMATCH && arg_err)
+        *arg_err = pos;
+    return hr;
+}
+
 /* ---- SAFEARRAY ------------------------------------------------------------------------------
  * The descriptor follows 16 hidden bytes, as on Windows: the DWORD just before it holds the element
  * VARTYPE (FADF_HAVEVARTYPE), or the 16 bytes hold the interface IID of a VT_UNKNOWN / VT_DISPATCH

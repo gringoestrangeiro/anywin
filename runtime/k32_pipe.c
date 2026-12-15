@@ -192,7 +192,6 @@ API(kernel32, HANDLE, CreateNamedPipeA, (const char *name, DWORD open_mode, DWOR
     (void)out_size;
     (void)in_size;
     (void)timeout;
-    (void)sa;
     (void)max_inst;
     if (!aw_pipe_name(name)) {
         fail(ERR_INVALID_NAME);
@@ -224,6 +223,7 @@ API(kernel32, HANDLE, CreateNamedPipeA, (const char *name, DWORD open_mode, DWOR
     aw_object *o = aw_object_new(H_FILE);
     in->obj = o;
     *aw_obj_ext(o) = in;
+    *aw_obj_inherit(o) = sa && *(const int *)((const char *)sa + 2 * sizeof(void *)) != 0;
     HANDLE h = aw_handle_alloc(H_FILE, o);
     if (!h) {
         free(o);
@@ -363,10 +363,25 @@ API(kernel32, BOOL, ConnectNamedPipe, (HANDLE h, void *ov))
         return fail(ERR_INVALID_PARAMETER), FALSE;
     }
     if (!in->overlapped || !ov) {
-        /* synchronous: block until a client connects (a non-overlapped handle ignores ov) */
+        /* synchronous: a client that connected before this call is ERROR_PIPE_CONNECTED, not
+         * success (Windows only returns TRUE when the client arrived during the call); otherwise
+         * block until a client connects (a non-overlapped handle ignores ov) */
+        int cfd = take_client(in->l);
+        if (cfd >= 0) {
+            aw_obj_set_fd(o, cfd);
+            if (ov)
+                AW_OV_STATUS(ov) = 0, AW_OV_BYTES(ov) = 0;
+            pthread_mutex_unlock(&pipe_lock);
+            return fail(ERR_PIPE_CONNECTED), FALSE;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            int e = errno;
+            pthread_mutex_unlock(&pipe_lock);
+            return fail(aw_errno_to_win(e)), FALSE;
+        }
         struct listener *l = in->l;
         pthread_mutex_unlock(&pipe_lock);
-        int cfd = wait_client(l, -1);
+        cfd = wait_client(l, -1);
         if (cfd < 0)
             return fail_errno(), FALSE;
         aw_obj_set_fd(o, cfd);

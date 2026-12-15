@@ -21,7 +21,10 @@ void aw_log(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    fprintf(stderr, "[anywin] ");
+    if (getenv("ANYWIN_LOG_PID"))
+        fprintf(stderr, "[anywin p%d] ", (int)getpid());
+    else
+        fprintf(stderr, "[anywin] ");
     vfprintf(stderr, fmt, ap);
     fputc('\n', stderr);
     va_end(ap);
@@ -145,15 +148,23 @@ static void set_gs(void *p)
 #endif
 
 /* The thread id is asked for on hot paths (every wait, critical section, GetCurrentThreadId):
- * cache it per thread instead of a gettid system call each time. A forked child gets a new id. */
-static __thread DWORD cached_tid;
-static void tid_after_fork(void) { cached_tid = 0; }
+ * cache it per thread instead of a gettid system call each time. A forked child gets a new id.
+ * aw_tls_serial is the thread's lock-bias identity, unique for the life of the process (a thread id
+ * can be reused), set by sync.c. The critical section fast path reads both inline (local-exec TLS,
+ * one instruction): it must not call out of an ms_abi function. */
+__thread DWORD aw_tls_tid AW_TLS_LE;
+__thread DWORD aw_tls_serial AW_TLS_LE = AW_SERIAL_UNSET;
+static void tid_after_fork(void)
+{
+    aw_tls_tid = 0;
+    aw_tls_serial = AW_SERIAL_UNSET;
+}
 __attribute__((constructor)) static void tid_init(void) { pthread_atfork(NULL, NULL, tid_after_fork); }
 DWORD aw_current_tid(void)
 {
-    DWORD t = cached_tid;
+    DWORD t = aw_tls_tid;
     if (__builtin_expect(!t, 0))
-        cached_tid = t = (DWORD)syscall(SYS_gettid);
+        aw_tls_tid = t = (DWORD)syscall(SYS_gettid);
     return t;
 }
 
@@ -218,6 +229,25 @@ void aw_crash_report(int sig, siginfo_t *si, void *uc_)
     aw_seh_print_backtrace(uc_);
 }
 
+/* ---- NSS ----------------------------------------------------------------- */
+/* The runtime is a static ELF. glibc's getaddrinfo/getpwuid/getservbyname follow /etc/nsswitch.conf
+ * and dlopen modules such as libnss_resolve.so.2 (systemd), which drag a second, dynamic libc.so.6
+ * into the process and crash (PuTTY died resolving a host name). Pin every database to the
+ * backends built into libc itself: "files" and, for host names, "dns" (/etc/resolv.conf, which
+ * reaches systemd-resolved through its 127.0.0.53 stub). */
+int __nss_configure_lookup(const char *db, const char *service_line);
+
+static void nss_init(void)
+{
+    static const char *const files_only[] = {"aliases",  "ethers",   "group",     "gshadow", "initgroups",
+                                             "netgroup", "passwd",   "protocols", "publickey", "rpc",
+                                             "services", "shadow"};
+    for (size_t i = 0; i < sizeof files_only / sizeof *files_only; i++)
+        __nss_configure_lookup(files_only[i], "files");
+    __nss_configure_lookup("hosts", "files dns");
+    __nss_configure_lookup("networks", "files dns");
+}
+
 extern void aw_kernel32_init(int argc, char **argv, char **envp);
 extern void aw_seh_init(void);
 extern void aw_msvcrt_init(void);
@@ -234,6 +264,7 @@ int main(int argc, char **argv, char **envp)
     aw_debug = d && *d && *d != '0';
     d = getenv("ANYWIN_STRICT");
     strict_mode = d && *d && *d != '0';
+    nss_init();
 
     pthread_attr_t attr;
     void *stackaddr = NULL;

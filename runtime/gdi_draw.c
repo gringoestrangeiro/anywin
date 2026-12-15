@@ -89,10 +89,10 @@ static void fill_dev(gdi_dc *d, RECT r, uint32_t px, int rop)
 
 void gdi_fill_dev(gdi_dc *d, RECT r, uint32_t px, int rop) { fill_dev(d, r, px, rop); }
 
-/* fill a device rectangle with a brush (solid or hatched) through the clip region */
+/* fill a device rectangle with a brush (solid or patterned) through the clip region */
 static void fill_brush(gdi_dc *d, RECT r, const gdi_brush *b, int rop)
 {
-    if (!b->hatched) {
+    if (!b->patterned) {
         fill_dev(d, r, b->fg, rop);
         return;
     }
@@ -378,6 +378,173 @@ API(gdi32, BOOL, Ellipse, (HDC hdc, int l, int t, int r, int b))
     return TRUE;
 }
 
+/* the pixels of g whose four neighbours are in g too */
+static void erode(aw_region *g)
+{
+    static const int off[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    aw_region src, t;
+    rgn_init(&src);
+    rgn_init(&t);
+    rgn_copy(&src, g);
+    for (int i = 0; i < 4; i++) {
+        rgn_copy(&t, &src);
+        rgn_offset(&t, off[i][0], off[i][1]);
+        rgn_intersect(g, &t);
+    }
+    rgn_free(&src);
+    rgn_free(&t);
+}
+
+/* RoundRect: the shape of CreateRoundRectRgn over [left, right) x [top, bottom), outlined inward
+ * with the pen (dash styles come out solid) and filled with the brush */
+API(gdi32, BOOL, RoundRect, (HDC hdc, int l, int t, int r, int b, int ew, int eh))
+{
+    gdi_dc *d = gdi_get_dc(hdc);
+    if (!d) {
+        aw_set_last_error(AW_ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (gdi_path_recording(d)) {
+        gdi_path_roundrect(d, l, t, r, b, ew, eh);
+        return TRUE;
+    }
+    rect_norm(&l, &t, &r, &b);
+    RECT e;
+    gdi_map_rect(d, &(RECT){l, t, r, b}, &e);
+    pen_t p;
+    int have_pen = get_pen(d, &p) && p.style != PS_NULL;
+    if (!have_pen) { /* as Rectangle: no pen loses the right column and bottom row */
+        e.right--;
+        e.bottom--;
+    }
+    if (!rect_nonempty(e))
+        return TRUE;
+    aw_region shape, inner;
+    rgn_init(&shape);
+    rgn_init(&inner);
+    gdi_rgn_roundrect(&shape, e.left, e.top, e.right + 1, e.bottom + 1, ew, eh);
+    rgn_copy(&inner, &shape);
+    if (have_pen) {
+        for (int i = 0; i < p.width && inner.n; i++)
+            erode(&inner);
+        gdi_brush edge = {.fg = p.px};
+        rgn_subtract(&shape, &inner);
+        gdi_fill_rgn_dev(d, &shape, &edge, d->rop2);
+    }
+    gdi_brush br;
+    if (get_brush(d, &br))
+        gdi_fill_rgn_dev(d, &inner, &br, d->rop2);
+    rgn_free(&shape);
+    rgn_free(&inner);
+    return TRUE;
+}
+
+/* ---------------------------------------------------------------------- */
+/* flood fill                                                              */
+/* ---------------------------------------------------------------------- */
+
+typedef struct {
+    gdi_dc *d;
+    RECT box;          /* surface rectangle the fill can reach */
+    uint8_t *mask;     /* one byte per pixel of box: already part of the area */
+    uint32_t color;
+    int surface;       /* FLOODFILLSURFACE: area of `color`; else area bounded by `color` */
+} flood_t;
+
+static int flood_wants(const flood_t *f, int x, int y)
+{
+    if (x < f->box.left || x >= f->box.right || !gdi_clip_ok(f->d, x, y))
+        return 0;
+    if (f->mask[(size_t)(y - f->box.top) * (size_t)(f->box.right - f->box.left) + (size_t)(x - f->box.left)])
+        return 0;
+    return ((surface_row(f->d->surf, y)[x] & 0x00FFFFFFu) == f->color) == f->surface;
+}
+
+API(gdi32, BOOL, ExtFloodFill, (HDC hdc, int x, int y, COLORREF color, UINT type))
+{
+    gdi_dc *d = gdi_get_dc(hdc);
+    if (!d) {
+        aw_set_last_error(AW_ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (type > 1 /* FLOODFILLSURFACE */) {
+        aw_set_last_error(AW_ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    int sx, sy;
+    gdi_map(d, x, y, &sx, &sy);
+    flood_t f = {d, rect_and(d->cb, rect_make(0, 0, d->surf->w, d->surf->h)), NULL, gdi_px(color & 0x00FFFFFFu),
+                 type == 1};
+    if (!rect_nonempty(f.box) || sy < f.box.top || sy >= f.box.bottom)
+        return FALSE;
+    size_t w = (size_t)(f.box.right - f.box.left), h = (size_t)(f.box.bottom - f.box.top);
+    f.mask = calloc(w, h);
+    if (!f.mask)
+        aw_fatal("gdi: out of memory");
+    if (!flood_wants(&f, sx, sy)) { /* outside the clip, or the start pixel is not part of an area */
+        free(f.mask);
+        return FALSE;
+    }
+    gdi_brush br;
+    if (!get_brush(d, &br)) {
+        free(f.mask);
+        return TRUE;
+    }
+    /* scan line fill (4-connected): collect the area first, so painting cannot change it */
+    size_t n = 0, cap = 64;
+    POINT *stack = malloc(sizeof *stack * cap);
+    if (!stack)
+        aw_fatal("gdi: out of memory");
+    stack[n++] = (POINT){sx, sy};
+    while (n) {
+        POINT q = stack[--n];
+        if (!flood_wants(&f, q.x, q.y))
+            continue;
+        int x0 = q.x, x1 = q.x + 1;
+        while (flood_wants(&f, x0 - 1, q.y))
+            x0--;
+        while (flood_wants(&f, x1, q.y))
+            x1++;
+        memset(f.mask + (size_t)(q.y - f.box.top) * w + (size_t)(x0 - f.box.left), 1, (size_t)(x1 - x0));
+        for (int ny = q.y - 1; ny <= q.y + 1; ny += 2) {
+            if (ny < f.box.top || ny >= f.box.bottom)
+                continue;
+            int run = 0;
+            for (int i = x0; i < x1; i++) {
+                int in = flood_wants(&f, i, ny);
+                if (in && !run) {
+                    if (n == cap) {
+                        cap *= 2;
+                        stack = realloc(stack, sizeof *stack * cap);
+                        if (!stack)
+                            aw_fatal("gdi: out of memory");
+                    }
+                    stack[n++] = (POINT){i, ny};
+                }
+                run = in;
+            }
+        }
+    }
+    for (size_t j = 0; j < h; j++) {
+        const uint8_t *row = f.mask + j * w;
+        for (size_t i = 0; i < w;) {
+            if (!row[i]) {
+                i++;
+                continue;
+            }
+            size_t e = i;
+            while (e < w && row[e])
+                e++;
+            fill_brush(d, rect_make(f.box.left + (int)i, f.box.top + (int)j, f.box.left + (int)e,
+                                    f.box.top + (int)j + 1), &br, d->rop2);
+            i = e;
+        }
+    }
+    free(stack);
+    free(f.mask);
+    return TRUE;
+}
+
 /* ---------------------------------------------------------------------- */
 /* polygons                                                                */
 /* ---------------------------------------------------------------------- */
@@ -511,10 +678,10 @@ static int rop3_uses_pat(uint32_t rop3) { return ((rop3 >> 4) & 0x0F) != (rop3 &
 
 static void blit_dev(gdi_dc *d, RECT dr, const uint32_t *src, const gdi_brush *pb, uint32_t rop3)
 {
-    gdi_brush none = {0, 0, 0, 0, NULL};
+    gdi_brush none = {0};
     if (!pb)
         pb = &none; /* a null brush reads as black */
-    int hatched = pb->hatched && rop3_uses_pat(rop3);
+    int patterned = pb->patterned && rop3_uses_pat(rop3);
     uint32_t pat = pb->fg;
     RECT srf = rect_make(0, 0, d->surf->w, d->surf->h);
     RECT c = rect_and(rect_and(dr, d->cb), srf);
@@ -527,7 +694,7 @@ static void blit_dev(gdi_dc *d, RECT dr, const uint32_t *src, const gdi_brush *p
             uint32_t *row = surface_row(d->surf, y);
             for (int x = q.left; x < q.right; x++) {
                 uint32_t s = src ? src[(size_t)(y - dr.top) * (size_t)dw + (size_t)(x - dr.left)] : 0;
-                if (hatched && !gdi_brush_at(pb, x, y, &pat))
+                if (patterned && !gdi_brush_at(pb, x, y, &pat))
                     continue; /* transparent hatch background */
                 row[x] = gdi_rop3(rop3, pat, s, row[x]);
             }
@@ -651,12 +818,12 @@ API(user32, int, FillRect, (HDC hdc, const RECT *rc, HBRUSH br))
 API(user32, int, FrameRect, (HDC hdc, const RECT *rc, HBRUSH br))
 {
     gdi_dc *d = gdi_get_dc(hdc);
-    COLORREF c;
+    gdi_brush b;
     if (!d || !rc) {
         aw_set_last_error(AW_ERROR_INVALID_HANDLE);
         return 0;
     }
-    int r = gdi_brush_color(d, br, &c);
+    int r = gdi_brush_get(d, br, &b);
     if (r < 0) {
         aw_set_last_error(AW_ERROR_INVALID_HANDLE);
         return 0;
@@ -665,11 +832,10 @@ API(user32, int, FrameRect, (HDC hdc, const RECT *rc, HBRUSH br))
     gdi_map_rect(d, rc, &dr);
     if (r == 0 || !rect_nonempty(dr))
         return 1;
-    uint32_t px = gdi_px(c);
-    fill_dev(d, rect_make(dr.left, dr.top, dr.right, dr.top + 1), px, R2_COPYPEN);
-    fill_dev(d, rect_make(dr.left, dr.bottom - 1, dr.right, dr.bottom), px, R2_COPYPEN);
-    fill_dev(d, rect_make(dr.left, dr.top, dr.left + 1, dr.bottom), px, R2_COPYPEN);
-    fill_dev(d, rect_make(dr.right - 1, dr.top, dr.right, dr.bottom), px, R2_COPYPEN);
+    fill_brush(d, rect_make(dr.left, dr.top, dr.right, dr.top + 1), &b, R2_COPYPEN);
+    fill_brush(d, rect_make(dr.left, dr.bottom - 1, dr.right, dr.bottom), &b, R2_COPYPEN);
+    fill_brush(d, rect_make(dr.left, dr.top, dr.left + 1, dr.bottom), &b, R2_COPYPEN);
+    fill_brush(d, rect_make(dr.right - 1, dr.top, dr.right, dr.bottom), &b, R2_COPYPEN);
     return 1;
 }
 

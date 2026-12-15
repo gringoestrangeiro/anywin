@@ -533,7 +533,12 @@ static UINT_PTR set_timer(HWND h, UINT_PTR id, UINT elapse, TIMERPROC proc)
     }
     if (elapse < AW_USER_TIMER_MIN)
         elapse = AW_USER_TIMER_MIN;
-    if (!id) {
+    UINT_PTR want = id;
+    /* Only a timer without a window gets a new id for id 0 (the id is then the return value). A timer
+     * on a window with id 0 is an ordinary timer: setting it again replaces the one that exists.
+     * Chromium's message pump re-arms its delayed-work timer this way on every schedule; allocating
+     * a new id each time left the old timers armed, and their WM_TIMER messages filled the queue. */
+    if (!id && !h) {
         id = q->next_timer_id++;
         if (!id) id = q->next_timer_id++;
     }
@@ -551,6 +556,8 @@ static UINT_PTR set_timer(HWND h, UINT_PTR id, UINT elapse, TIMERPROC proc)
     t->elapse = elapse;
     t->proc = proc;
     t->due = aw_tick_ms() + elapse;
+    ITRACE("timer: SetTimer(%p, id %#lx, %u ms, proc %p) -> %#lx", (void *)h, (unsigned long)want, elapse,
+           (void *)proc, (unsigned long)id);
     return id;
 }
 
@@ -626,7 +633,7 @@ static void idle_wait(aw_queue *q, int max_ms)
         if (timeout < 0 || left < timeout)
             timeout = left;
     }
-    int fl = aw_focus_idle_ms(); /* a delayed focus loss */
+    int fl = aw_focus_idle_ms(q); /* a delayed focus loss this queue applies */
     if (fl >= 0 && (timeout < 0 || fl < timeout))
         timeout = fl;
     /* One critical section decides how to sleep and checks the queue: a post or a release of the
@@ -896,14 +903,16 @@ API(user32, LRESULT, DispatchMessageA, (const MSG *m))
     }
     aw_win *w = from(m->hwnd);
     if (!w) return 0;
+    if (m->message == WM_WINDOWPOSCHANGED && w->configure_pending &&
+        m->lParam == (LPARAM)&w->configure_pos) {
+        if (!aw_apply_pending_configure(w))
+            return 0;
+        if (!(w = from(m->hwnd)))
+            return 0;
+    }
     if (m->message == WM_INPUT || m->message == WM_KEYDOWN || m->message == WM_KEYUP)
         ITRACE("dispatch: msg %#x wp %#lx lp %#lx hwnd %p", m->message, (unsigned long)m->wParam,
                (unsigned long)m->lParam, (void *)m->hwnd);
-    aw_region painted;
-    rgn_init(&painted);
-    if (m->message == WM_PAINT)
-        for (int i = 0; i < w->update.n; i++)
-            rgn_union_rect(&painted, &w->update.r[i]);
     LRESULT r = aw_call_proc(w, m->message, m->wParam, m->lParam, w->unicode);
     if (m->message == WM_PAINT) {
         /* a handler that did not BeginPaint must not be asked again for the same area */
@@ -911,10 +920,8 @@ API(user32, LRESULT, DispatchMessageA, (const MSG *m))
         if (ww) {
             rgn_clear(&ww->update);
             ww->erase_pending = 0;
-            aw_invalidate_children_in(ww, &painted);
         }
     }
-    rgn_free(&painted);
     return r;
 }
 API(user32, LRESULT, DispatchMessageW, (const MSG *m)) { return __aw_user32_DispatchMessageA(m); }
@@ -948,6 +955,7 @@ static LRESULT ctlcolor(aw_win *w, UINT msg, WPARAM wp)
     int bk = 5 /* COLOR_WINDOW */, tx = 8 /* COLOR_WINDOWTEXT */;
     switch (msg) {
     case WM_CTLCOLORBTN: case WM_CTLCOLORDLG: case WM_CTLCOLORSCROLLBAR:
+    case WM_CTLCOLORSTATIC: case WM_CTLCOLORMSGBOX: /* only edits and list boxes are on COLOR_WINDOW */
         bk = 15 /* COLOR_BTNFACE */;
         tx = 18 /* COLOR_BTNTEXT */;
         break;
@@ -957,6 +965,8 @@ static LRESULT ctlcolor(aw_win *w, UINT msg, WPARAM wp)
     set_bkcolors((HDC)wp, bk, tx);
     return (LRESULT)(uintptr_t)__aw_user32_GetSysColorBrush(bk);
 }
+
+static __thread UINT menu_key; /* VK_MENU or VK_F10 held with nothing else pressed */
 
 LRESULT aw_defwndproc(aw_win *w, UINT msg, WPARAM wp, LPARAM lp, int unicode)
 {
@@ -1002,8 +1012,17 @@ LRESULT aw_defwndproc(aw_win *w, UINT msg, WPARAM wp, LPARAM lp, int unicode)
         return aw_nc_hit(w, sx - ox, sy - oy);
     }
     case WM_NCLBUTTONDOWN:
+        menu_key = 0;
         if (wp == HTHSCROLL || wp == HTVSCROLL)
             aw_scroll_track(w, (int)wp, (short)LOWORD(lp), (short)HIWORD(lp));
+        else if (wp == 5 /* HTMENU */)
+            aw_call_proc(w, WM_SYSCOMMAND, 0xF090 /* SC_MOUSEMENU */ | 5, lp, w->unicode);
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_KEYDOWN:
+        menu_key = 0; /* Alt with something else in between does not open the menu */
         return 0;
     case WM_NCACTIVATE:
         return TRUE;
@@ -1051,24 +1070,46 @@ LRESULT aw_defwndproc(aw_win *w, UINT msg, WPARAM wp, LPARAM lp, int unicode)
         case SC_RESTORE:
             aw_show_window(w, 9);
             break;
-        case SC_KEYMENU:
-            if (!w->parent && w->menu)
-                aw_menubar_track(h, w->menu, -1, -1, (int)lp);
+        case SC_KEYMENU: {
+            aw_win *top = aw_top_ancestor(w);
+            if (top && top->menu)
+                aw_menubar_track(top->hwnd, top->menu, -1, -1, (int)lp);
+            break;
+        }
+        case 0xF090: /* SC_MOUSEMENU: lParam is the click in screen coordinates */
+            if ((wp & 0xF) == 5 /* HTMENU */ && !w->parent && w->menu) {
+                int ox, oy;
+                aw_screen_pos(w, &ox, &oy);
+                aw_menubar_track(h, w->menu, (short)LOWORD(lp) - ox, (short)HIWORD(lp) - oy, 0);
+            }
             break;
         default:
             break;
         }
         return 0;
-    case WM_SYSKEYDOWN: {
-        aw_queue *q = aw_queue_current();
-        (void)q;
-        if (wp == 0x73 /* VK_F4 */ && aw_is_alt_down()) {
+    case WM_SYSKEYDOWN:
+        /* Alt or F10 pressed and released alone enters the menu bar */
+        menu_key = wp == 0x12 /* VK_MENU */ || wp == 0x79 /* VK_F10 */ ? (UINT)wp : 0;
+        if (wp == 0x73 /* VK_F4 */ && aw_is_alt_down())
             aw_call_proc(w, WM_SYSCOMMAND, SC_CLOSE, 0, w->unicode);
-        } else if (wp == 0x79 /* VK_F10 */ && !w->parent && w->menu) {
-            aw_menubar_track(h, w->menu, -1, -1, 0x79);
-        }
+        return 0;
+    case WM_KEYUP:
+    case WM_SYSKEYUP: {
+        int enter = menu_key && wp == menu_key;
+        menu_key = 0;
+        aw_win *top = enter ? aw_top_ancestor(w) : NULL;
+        if (top)
+            aw_call_proc(top, WM_SYSCOMMAND, SC_KEYMENU, 0, top->unicode);
         return 0;
     }
+    case WM_SYSCHAR:
+        menu_key = 0;
+        if ((lp & (1 << 29)) && wp && wp != '\t' && wp != 0x1B && wp != ' ') {
+            aw_win *top = aw_top_ancestor(w);
+            if (top && top->menu)
+                aw_call_proc(w, WM_SYSCOMMAND, SC_KEYMENU, (LPARAM)wp, w->unicode);
+        }
+        return 0;
     case WM_GETTEXT: {
         if (!lp || wp == 0) return 0;
         if (w->unicode) {
@@ -1198,5 +1239,33 @@ API(user32, LRESULT, DefWindowProcW, (HWND h, UINT msg, WPARAM wp, LPARAM lp))
     if (!w) return 0;
     return aw_call_conv((WNDPROC)(void *)def_in_proc_charset, h, msg, wp, lp, 1, w->unicode);
 }
+/* DefFrameProc: a frame keeps its MDI client window covering its client area, passes it the focus and
+ * the activation state, and otherwise behaves as DefWindowProc (which it is with no MDI client). */
+extern BOOL WINAPI __aw_user32_MoveWindow(HWND, int, int, int, int, BOOL);
+extern HWND WINAPI __aw_user32_SetFocus(HWND);
+
+static void frame_defaults(HWND client, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (!client || !from(client))
+        return;
+    if (msg == WM_SIZE)
+        __aw_user32_MoveWindow(client, 0, 0, (int)(lp & 0xffff), (int)((lp >> 16) & 0xffff), TRUE);
+    else if (msg == WM_SETFOCUS)
+        __aw_user32_SetFocus(client);
+    else if (msg == WM_NCACTIVATE)
+        __aw_user32_SendMessageW(client, msg, wp, lp);
+}
+
+API(user32, LRESULT, DefFrameProcA, (HWND h, HWND client, UINT msg, WPARAM wp, LPARAM lp))
+{
+    frame_defaults(client, msg, wp, lp);
+    return __aw_user32_DefWindowProcA(h, msg, wp, lp);
+}
+API(user32, LRESULT, DefFrameProcW, (HWND h, HWND client, UINT msg, WPARAM wp, LPARAM lp))
+{
+    frame_defaults(client, msg, wp, lp);
+    return __aw_user32_DefWindowProcW(h, msg, wp, lp);
+}
+
 API(user32, LRESULT, DefMDIChildProcA, (HWND h, UINT msg, WPARAM wp, LPARAM lp)) { return __aw_user32_DefWindowProcA(h, msg, wp, lp); }
 API(user32, LRESULT, DefMDIChildProcW, (HWND h, UINT msg, WPARAM wp, LPARAM lp)) { return __aw_user32_DefWindowProcW(h, msg, wp, lp); }

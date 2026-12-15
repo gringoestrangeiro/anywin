@@ -51,6 +51,37 @@ static __attribute__((noinline)) void dirty_stack(void)
 
 int main(void)
 {
+    /* ---- GetProductInfo / RtlGetProductInfo ---- */
+    DWORD product = 0;
+    check(GetProductInfo(10, 0, 0, 0, &product) && product == 0x30 /* PRODUCT_PROFESSIONAL */,
+          "GetProductInfo reports Windows 10 Pro");
+    SetLastError(0);
+    check(!GetProductInfo(10, 0, 0, 0, NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "GetProductInfo rejects a NULL product pointer");
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    BOOL(WINAPI * rtl_product)(DWORD, DWORD, DWORD, DWORD, DWORD *) =
+        ntdll ? (BOOL(WINAPI *)(DWORD, DWORD, DWORD, DWORD, DWORD *))(void *)GetProcAddress(ntdll,
+                                                                                         "RtlGetProductInfo")
+              : NULL;
+    product = 0;
+    check(rtl_product && rtl_product(10, 0, 0, 0, &product) && product == 0x30,
+          "RtlGetProductInfo matches GetProductInfo");
+
+    /* ---- GetSystemWindowsDirectory ---- */
+    char sysdir[32];
+    WCHAR sysdirw[32];
+    char windir[32];
+    WCHAR windirw[32];
+    check(GetSystemWindowsDirectoryA(sysdir, sizeof sysdir) == strlen("C:\\Windows") &&
+              !strcmp(sysdir, "C:\\Windows") && GetWindowsDirectoryA(windir, sizeof windir) == strlen(windir) &&
+              !strcmp(sysdir, windir),
+          "GetSystemWindowsDirectoryA is the Windows directory");
+    check(GetSystemWindowsDirectoryW(sysdirw, 32) == wcslen(L"C:\\Windows") && !wcscmp(sysdirw, L"C:\\Windows") &&
+              GetWindowsDirectoryW(windirw, 32) == wcslen(windirw) && !wcscmp(sysdirw, windirw),
+          "GetSystemWindowsDirectoryW is the Windows directory");
+    check(GetSystemWindowsDirectoryW(NULL, 0) == sizeof("C:\\Windows"),
+          "GetSystemWindowsDirectoryW reports the needed size");
+
     /* ---- GetThreadIOPendingFlag ---- */
     BOOL pending = 7;
     check(GetThreadIOPendingFlag(GetCurrentThread(), &pending) && pending == FALSE, "GetThreadIOPendingFlag");

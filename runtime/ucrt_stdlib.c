@@ -4,6 +4,7 @@
  * Errors follow the secure-CRT convention of the neighbouring files: errno_t result, errno set,
  * output buffers emptied. */
 #include "aw.h"
+#include "k32.h"
 #include <errno.h>
 #include <math.h>
 #include <malloc.h>
@@ -152,7 +153,7 @@ API(msvcrt, size_t, _msize, (void *p))
         aw_invalid_parameter_soft();
         return (size_t)-1;
     }
-    return malloc_usable_size(p);
+    return aw_heap_size(p);
 }
 
 /* ---- _ecvt_s ---------------------------------------------------------------------------- */
@@ -252,17 +253,21 @@ API(msvcrt, void *, _calloc_base, (size_t n, size_t m)) { return calloc(n, m); }
 API(msvcrt, void *, _realloc_base, (void *p, size_t n)) { return realloc(p, n); }
 API(msvcrt, void, _free_base, (void *p)) { free(p); }
 
-/* realloc that zeroes the grown part. The old size is the block's usable size (_msize). */
+/* realloc that zeroes the grown part, past the size the block was asked for (_msize) */
 API(msvcrt, void *, _recalloc, (void *p, size_t n, size_t size))
 {
     if (size && n > (size_t)-1 / size) {
         errno = ENOMEM;
         return NULL;
     }
-    size_t total = n * size, old = p ? malloc_usable_size(p) : 0;
-    void *q = realloc(p, total);
-    if (q && total > old)
-        memset((char *)q + old, 0, total - old);
+    size_t total = n * size;
+    if (p && !total) {
+        free(p);
+        return NULL;
+    }
+    void *q = p ? aw_heap_resize(p, total, 1) : aw_heap_new(total, 1);
+    if (!q)
+        errno = ENOMEM;
     return q;
 }
 

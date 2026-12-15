@@ -462,6 +462,7 @@ API(kernel32, BOOL, CancelIo, (HANDLE h))
         return fail(ERR_INVALID_HANDLE), FALSE;
     aw_dirwatch_cancel(o, NULL);
     aw_pipe_cancel(o, NULL);
+    aw_fileov_cancel(o, NULL);
     return TRUE;
 }
 
@@ -1206,17 +1207,11 @@ API(kernel32, BOOL, EnumResourceNamesW, (HMODULE mod, const WCHAR *type, ENUMRES
 {
     if (!type || !cb)
         return fail(ERR_INVALID_PARAMETER), FALSE;
-    void *h = (void *)((uintptr_t)mod & ~(uintptr_t)3); /* data-file load flags live in the low bits */
-    int mi = h ? aw_mod_find_handle(h) : 0;
-    if (mi < 0)
+    const uint8_t *base = aw_resource_image(mod);
+    if (!base)
         return fail(ERR_RESOURCE_DATA_NOT_FOUND), FALSE; /* system DLLs carry no resources */
-    const uint8_t *base = (const uint8_t *)(uintptr_t)aw_mod_get(mi)->base;
-    uint32_t pe = rd32(base + 0x3c);
-    const uint8_t *opt = base + pe + 24;
-    if (rd32(opt + AW_PE_NDIRS_OFF) < 3 || !rd32(opt + AW_PE_DIRS_OFF + 16))
-        return fail(ERR_RESOURCE_DATA_NOT_FOUND), FALSE;
-    const uint8_t *res = base + rd32(opt + AW_PE_DIRS_OFF + 16), *lim = res + rd32(opt + AW_PE_DIRS_OFF + 20);
-    if (res + 16 > lim)
+    const uint8_t *lim, *res = aw_resource_dir(base, &lim);
+    if (!res || res + 16 > lim)
         return fail(ERR_RESOURCE_DATA_NOT_FOUND), FALSE;
     /* type level */
     uint32_t ntype = (uint32_t)rd16(res + 12) + rd16(res + 14), tdir = 0;
@@ -1285,15 +1280,12 @@ static BOOL enum_langs(HMODULE mod, const WCHAR *type, const WCHAR *name, const 
 {
     if (!type || !name || !cb)
         return fail(ERR_INVALID_PARAMETER), FALSE;
-    void *h = (void *)((uintptr_t)mod & ~(uintptr_t)3);
-    int mi = h ? aw_mod_find_handle(h) : 0;
-    if (mi < 0)
+    const uint8_t *base = aw_resource_image(mod);
+    if (!base)
+        return fail(ERR_RESOURCE_DATA_NOT_FOUND), FALSE; /* system DLLs carry no resources */
+    const uint8_t *lim, *res = aw_resource_dir(base, &lim);
+    if (!res)
         return fail(ERR_RESOURCE_DATA_NOT_FOUND), FALSE;
-    const uint8_t *base = (const uint8_t *)(uintptr_t)aw_mod_get(mi)->base;
-    const uint8_t *opt = base + rd32(base + 0x3c) + 24;
-    if (rd32(opt + AW_PE_NDIRS_OFF) < 3 || !rd32(opt + AW_PE_DIRS_OFF + 16))
-        return fail(ERR_RESOURCE_DATA_NOT_FOUND), FALSE;
-    const uint8_t *res = base + rd32(opt + AW_PE_DIRS_OFF + 16), *lim = res + rd32(opt + AW_PE_DIRS_OFF + 20);
     const uint8_t *te = res_find(res, lim, 0, type);
     if (!te || !(rd32(te + 4) & 0x80000000u))
         return fail(ERR_RESOURCE_TYPE_NOT_FOUND), FALSE;
@@ -1341,15 +1333,12 @@ static BOOL enum_types(HMODULE mod, ENUMRESTYPEPROC cb, LONG_PTR lparam, int nar
 {
     if (!cb)
         return fail(ERR_INVALID_PARAMETER), FALSE;
-    void *h = (void *)((uintptr_t)mod & ~(uintptr_t)3);
-    int mi = h ? aw_mod_find_handle(h) : 0;
-    if (mi < 0)
+    const uint8_t *base = aw_resource_image(mod);
+    if (!base)
+        return fail(ERR_RESOURCE_DATA_NOT_FOUND), FALSE; /* system DLLs carry no resources */
+    const uint8_t *lim, *res = aw_resource_dir(base, &lim);
+    if (!res)
         return fail(ERR_RESOURCE_DATA_NOT_FOUND), FALSE;
-    const uint8_t *base = (const uint8_t *)(uintptr_t)aw_mod_get(mi)->base;
-    const uint8_t *opt = base + rd32(base + 0x3c) + 24;
-    if (rd32(opt + AW_PE_NDIRS_OFF) < 3 || !rd32(opt + AW_PE_DIRS_OFF + 16))
-        return fail(ERR_RESOURCE_DATA_NOT_FOUND), FALSE;
-    const uint8_t *res = base + rd32(opt + AW_PE_DIRS_OFF + 16), *lim = res + rd32(opt + AW_PE_DIRS_OFF + 20);
     if (res + 16 > lim)
         return fail(ERR_RESOURCE_DATA_NOT_FOUND), FALSE;
     uint32_t n = (uint32_t)rd16(res + 12) + rd16(res + 14);

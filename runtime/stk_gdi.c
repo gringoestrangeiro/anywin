@@ -51,13 +51,15 @@ API(gdi32, HBITMAP, CreateDIBSection, (HDC hdc, const void *bmi, UINT usage, voi
         aw_set_last_error(E_INVALID_PARAMETER);
         return NULL;
     }
-    if (hd->biBitCount != 32 ||
-        !(hd->biCompression == BI_RGB ||
-          (hd->biCompression == BI_BITFIELDS &&
-           ((const DWORD *)((const uint8_t *)hd + 40))[0] == 0x00FF0000u &&
-           ((const DWORD *)((const uint8_t *)hd + 40))[1] == 0x0000FF00u &&
-           ((const DWORD *)((const uint8_t *)hd + 40))[2] == 0x000000FFu))) {
-        /* the GDI backend only has one pixel format */
+    int rgb24 = hd->biBitCount == 24 && hd->biCompression == BI_RGB;
+    if (!rgb24 &&
+        (hd->biBitCount != 32 ||
+         !(hd->biCompression == BI_RGB ||
+           (hd->biCompression == BI_BITFIELDS &&
+            ((const DWORD *)((const uint8_t *)hd + 40))[0] == 0x00FF0000u &&
+            ((const DWORD *)((const uint8_t *)hd + 40))[1] == 0x0000FF00u &&
+            ((const DWORD *)((const uint8_t *)hd + 40))[2] == 0x000000FFu)))) {
+        /* the GDI backend draws in one pixel format; 24 bpp keeps a copy of it */
         aw_set_last_error(E_INVALID_PARAMETER);
         return NULL;
     }
@@ -68,6 +70,26 @@ API(gdi32, HBITMAP, CreateDIBSection, (HDC hdc, const void *bmi, UINT usage, voi
     }
     aw_surface *s = top_down ? surface_wrap(mem, w, h, w) : surface_wrap(mem + (size_t)(h - 1) * (size_t)w, w, h, -w);
     s->mem = mem;
+    void *bits = mem;
+    if (rgb24) {
+        aw_surface_copy *c = calloc(1, sizeof *c);
+        if (!c)
+            aw_fatal("gdi: out of memory");
+        c->stride = (w * 3 + 3) & ~3;
+        c->top_down = top_down;
+        c->bits = calloc((size_t)c->stride, (size_t)h);
+        c->seen = calloc((size_t)c->stride, (size_t)h);
+        if (!c->bits || !c->seen) {
+            free(c->bits);
+            free(c->seen);
+            free(c);
+            surface_free(s);
+            aw_set_last_error(8);
+            return NULL;
+        }
+        s->copy = c;
+        bits = c->bits;
+    }
     gdi_obj *o = gdi_alloc_obj(GDI_OBJ_BITMAP);
     o->u.bmp = s;
     gdi_dibinfo *di = calloc(1, sizeof *di); /* what GetObject reports in DIBSECTION */
@@ -81,7 +103,7 @@ API(gdi32, HBITMAP, CreateDIBSection, (HDC hdc, const void *bmi, UINT usage, voi
     di->offset = offset;
     o->ext = di;
     if (bits_out)
-        *bits_out = mem;
+        *bits_out = bits;
     return (HBITMAP)gdi_obj_handle(o);
 }
 

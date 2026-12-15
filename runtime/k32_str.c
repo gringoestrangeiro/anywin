@@ -17,6 +17,11 @@ API(kernel32, int, lstrlenA, (const char *s))
     return s ? (int)strlen(s) : 0;
 }
 
+API(kernel32, int, lstrlen, (const char *s)) /* kernel32 also exports the unsuffixed name */
+{
+    return s ? (int)strlen(s) : 0;
+}
+
 API(kernel32, int, lstrlenW, (const WCHAR *s))
 {
     return s ? (int)aw_wcslen(s) : 0;

@@ -23,6 +23,7 @@ extern char **environ;
 extern const struct aw_export __start_aw_exports[], __stop_aw_exports[];
 
 char aw_exe_unix[4096];
+char aw_image_path_unix[4096];
 char aw_exe_win[4096];
 char aw_curdir_win[4096];
 
@@ -959,10 +960,18 @@ void aw_kernel32_init(int argc, char **argv, char **envp)
     if (l < 0)
         l = 0;
     aw_exe_unix[l] = 0;
-    char *w = aw_win_path(aw_exe_unix);
+    /* a bundled program (--program) runs from an anonymous file and stands for the PE that was run */
+    const char *image = getenv("ANYWIN_IMAGE_PATH");
+    if (image && !strncmp(aw_exe_unix, "/memfd:", 7)) {
+        snprintf(aw_image_path_unix, sizeof aw_image_path_unix, "%s", image);
+        strcpy(aw_exe_unix, "/proc/self/exe");
+    }
+    unsetenv("ANYWIN_IMAGE_PATH");
+    char *w = aw_win_path(aw_image_path_unix[0] ? aw_image_path_unix : aw_exe_unix);
     snprintf(aw_exe_win, sizeof aw_exe_win, "%s", w);
     free(w);
-    exe_win_pe_name();
+    if (!aw_image_path_unix[0])
+        exe_win_pe_name();
     char cwd[4096];
     if (getcwd(cwd, sizeof cwd)) {
         w = aw_win_path(cwd);
@@ -972,6 +981,7 @@ void aw_kernel32_init(int argc, char **argv, char **envp)
         strcpy(aw_curdir_win, "Z:\\");
 
     std_handles_init();
+    aw_handle_inherit_init();
     aw_init_environment();
     build_command_line(argc, argv);
 
@@ -1078,7 +1088,6 @@ API(kernel32, HANDLE, GetStdHandle, (DWORD which))
 
 API(kernel32, BOOL, WriteFile, (HANDLE h, const void *buf, DWORD n, DWORD *written, void *ov))
 {
-    /* no overlapped I/O: writes complete before returning, so ov only receives the final result */
     if (written)
         *written = 0;
     int fd = aw_handle_fd(h);
@@ -1086,6 +1095,8 @@ API(kernel32, BOOL, WriteFile, (HANDLE h, const void *buf, DWORD n, DWORD *writt
         aw_set_last_error(6);
         return FALSE;
     }
+    if (ov && lseek(fd, 0, SEEK_CUR) < 0) /* a pipe, socket or terminal: overlapped request */
+        return aw_fileov_io(h, aw_handle_get(h, H_FILE), 1, (void *)buf, n, written, ov);
     const uint8_t *p = buf;
     DWORD done = 0;
     /* OVERLAPPED Offset/OffsetHigh on a file: write there (0xFFFFFFFF:FFFFFFFF appends); pipes,
@@ -1124,6 +1135,7 @@ void aw_file_close(aw_object *o)
     char **path = aw_obj_path(o);
     if (aw_obj_type(o) == H_FILE) {
         aw_dirwatch_release(o);
+        aw_fileov_release(o); /* cancel and wait for pending overlapped ReadFile/WriteFile */
         aw_dirscan_release(o);
     }
     if (aw_obj_type(o) == H_FIND) {
@@ -1293,7 +1305,9 @@ _Static_assert(sizeof(MBI_X64) == (AW_X86 ? 28 : 48), "MEMORY_BASIC_INFORMATION 
 struct mapent {
     uintptr_t start, end;
     int r, w, x;
-    char *path; /* NULL for anonymous memory */
+    unsigned long ino; /* /proc/self/maps inode: distinguishes different files with the same name */
+    char dev[32];      /* /proc/self/maps device */
+    char *path;        /* NULL for anonymous memory */
 };
 struct mapset {
     struct mapent *e;
@@ -1310,9 +1324,11 @@ static void maps_load(struct mapset *m)
         return;
     char line[8192];
     while (fgets(line, sizeof line, f)) {
-        unsigned long s, e;
-        char perm[8] = {0}, path[4096] = {0};
-        if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %4095[^\n]", &s, &e, perm, path) < 3)
+        unsigned long s, e, ino = 0;
+        char perm[8] = {0}, dev[32] = {0};
+        int used = 0;
+        /* address perms offset dev inode [pathname] */
+        if (sscanf(line, "%lx-%lx %7s %*s %31s %lu %n", &s, &e, perm, dev, &ino, &used) < 5)
             continue;
         if (m->n == cap) {
             size_t nc = cap ? cap * 2 : 256;
@@ -1328,7 +1344,20 @@ static void maps_load(struct mapset *m)
         me->r = perm[0] == 'r';
         me->w = perm[1] == 'w';
         me->x = perm[2] == 'x';
-        me->path = path[0] ? strdup(path) : NULL;
+        me->ino = ino;
+        snprintf(me->dev, sizeof me->dev, "%s", dev);
+        me->path = NULL;
+        if (used > 0) {
+            const char *p = line + used;
+            while (*p == ' ' || *p == '\t')
+                p++;
+            size_t n = strlen(p);
+            while (n && (p[n - 1] == '\n' || p[n - 1] == '\r'))
+                n--;
+            if (n) {
+                me->path = strndup(p, n);
+            }
+        }
     }
     fclose(f);
 }
@@ -1350,16 +1379,16 @@ static long maps_at(const struct mapset *m, uintptr_t a)
     return -1;
 }
 
-static int same_path(const char *a, const char *b)
+static int same_file(const struct mapent *a, const struct mapent *b)
 {
-    if (!a || !b)
-        return a == b;
-    return !strcmp(a, b);
+    if (!a->path || !b->path)
+        return !a->path && !b->path;
+    return a->ino == b->ino && !strcmp(a->dev, b->dev) && !strcmp(a->path, b->path);
 }
 
 static int same_prot(const struct mapent *a, const struct mapent *b)
 {
-    return a->r == b->r && a->w == b->w && a->x == b->x && same_path(a->path, b->path);
+    return a->r == b->r && a->w == b->w && a->x == b->x && same_file(a, b);
 }
 
 /* Windows protection constant of one mapping */
@@ -1424,7 +1453,7 @@ static size_t alloc_lo(const struct mapset *m, size_t i)
     if (!m->e[i].path)
         return prot_run_lo(m, i);
     size_t lo = i;
-    while (lo > 0 && m->e[lo - 1].end == m->e[lo].start && same_path(m->e[lo - 1].path, m->e[i].path))
+    while (lo > 0 && m->e[lo - 1].end == m->e[lo].start && same_file(&m->e[lo - 1], &m->e[i]))
         lo--;
     return lo;
 }
@@ -1444,6 +1473,15 @@ API(kernel32, SIZE_T, VirtualQuery, (const void *addr, void *buf, SIZE_T len))
     uintptr_t pg = a & ~(PGSZ - 1);
     MBI_X64 mbi;
     memset(&mbi, 0, sizeof mbi);
+    uintptr_t free_end;
+    if (aw_lowmem_reserved_range(a, &free_end)) {
+        mbi.BaseAddress = (void *)pg;
+        mbi.RegionSize = free_end - pg;
+        mbi.State = MEM_FREE;
+        mbi.Protect = PAGE_NOACCESS;
+        memcpy(buf, &mbi, sizeof mbi);
+        return sizeof mbi;
+    }
     struct mapset m;
     maps_load(&m);
     long i = maps_at(&m, a);
@@ -1616,21 +1654,12 @@ static int res_find(const uint8_t *res, const uint8_t *lim, const uint8_t *dir, 
 
 void *aw_find_resource(void *module, const void *type, const void *name, uint32_t *size)
 {
-    int mi = module ? aw_mod_find_handle(module) : 0;
-    if (mi < 0)
+    uint8_t *base = (uint8_t *)aw_resource_image(module);
+    if (!base)
         return NULL; /* fake DLL modules carry no resources */
-    uint8_t *base = (uint8_t *)(uintptr_t)aw_mod_get(mi)->base;
-    uint32_t pe, ndirs, rva, rsz;
-    memcpy(&pe, base + 0x3c, 4);
-    uint8_t *opt = base + pe + 24;
-    memcpy(&ndirs, opt + AW_PE_NDIRS_OFF, 4);
-    if (ndirs < 3)
+    const uint8_t *lim, *res = aw_resource_dir(base, &lim);
+    if (!res)
         return NULL;
-    memcpy(&rva, opt + AW_PE_DIRS_OFF + 2 * 8, 4); /* data directory 2: resources */
-    memcpy(&rsz, opt + AW_PE_DIRS_OFF + 2 * 8 + 4, 4);
-    if (!rva)
-        return NULL;
-    const uint8_t *res = base + rva, *lim = res + rsz;
     struct rname t, n;
     rname_of(type, &t);
     rname_of(name, &n);

@@ -214,10 +214,15 @@ static void focus_out_later(aw_win *top)
     g_focus_out_due = now_ms() + AW_FOCUS_OUT_DELAY_MS;
 }
 
-/* milliseconds until a pending focus loss is due, -1 with none */
-int aw_focus_idle_ms(void)
+/* milliseconds until a pending focus loss is due, -1 with none. Only the queue of the window applies the
+ * loss (aw_focus_idle), so for any other queue there is nothing to wait for: its timeout would be 0 for
+ * as long as the owner sleeps, and the other thread would spin. The owner's own wait includes the delay. */
+int aw_focus_idle_ms(aw_queue *q)
 {
     if (!g_focus_out_hwnd)
+        return -1;
+    aw_win *w = from(g_focus_out_hwnd);
+    if (w && queue_of(w) != q)
         return -1;
     int32_t left = (int32_t)(g_focus_out_due - now_ms());
     return left < 0 ? 0 : left;
@@ -521,12 +526,13 @@ static void key_message(aw_plat_event *ev, int down)
     HWND target = q->focus && from(q->focus) ? q->focus : top->hwnd;
     aw_win *tw = from(target);
     if (!tw) return;
-    int sys = (ev->mods & AW_MOD_ALT) || ev->vk == 0x79 /* VK_F10 */;
+    /* Alt itself is a system key: X reports the modifier state from before the press */
+    int sys = (ev->mods & AW_MOD_ALT) || ev->vk == 0x12 /* VK_MENU */ || ev->vk == 0x79 /* VK_F10 */;
     UINT msg = down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP);
     LPARAM lp = 1;
     lp |= (LPARAM)(ev->scancode & 0xFF) << 16;
     if (ev->scancode & 0x100) lp |= (LPARAM)1 << 24;
-    if (ev->mods & AW_MOD_ALT) lp |= (LPARAM)1 << 29;
+    if ((ev->mods & AW_MOD_ALT) || (down && ev->vk == 0x12)) lp |= (LPARAM)1 << 29;
     if (!down) lp |= ((LPARAM)1 << 30) | ((LPARAM)1 << 31);
     else if (ev->is_repeat) lp |= (LPARAM)1 << 30;
     aw_key_set(ev->vk, down, 0);
@@ -550,18 +556,21 @@ static void button_event(aw_plat_event *ev, int down)
     int vk = btn == 1 ? 1 : btn == 2 ? 4 : btn == 3 ? 2 : (btn == 4 ? 5 : btn == 5 ? 6 : 0);
     if (vk) aw_key_set(vk, down, 0);
     aw_queue *q = queue_of(top);
-    if (down) {
+    if (down && !(top->exstyle & 0x08000000 /* WS_EX_NOACTIVATE */)) {
         if (!q->active || q->active != top->hwnd)
             aw_activate_top(top, 1);
     }
-    /* non-client: the menu bar belongs to menu.c */
+    /* non-client: the menu bar */
     int sx = ev->x, sy = ev->y;
     /* MSG.pt is in screen coordinates; ev->x/y are relative to the top-level's X window */
     int psx = sx + top->rect.left, psy = sy + top->rect.top;
     aw_win *cap = from(q->capture);
-    if (!cap && top->menu && !top->parent && sy < top->client.top) {
-        if (down)
-            aw_menubar_track(top->hwnd, top->menu, sx, sy, 0);
+    if (!cap && sy < top->client.top && aw_menu_height(top) > 0) {
+        if (top->enabled && (btn == 1 || btn == 3)) {
+            /* WM_NCLBUTTONDOWN / UP, WM_NCRBUTTONDOWN / UP; DefWindowProc tracks the menu */
+            UINT nc = (btn == 1 ? 0x00A1 : 0x00A4) + (down ? 0 : 1);
+            aw_post_input(top, nc, 5 /* HTMENU */, MAKELONG(psx, psy), ev->time, psx, psy);
+        }
         return;
     }
     aw_win *target = cap ? cap : child_hit(top, sx, sy);
@@ -615,6 +624,8 @@ static void motion_event(aw_plat_event *ev)
     aw_win *cap = from(q->capture);
     int sx = ev->x, sy = ev->y;
     int psx = sx + top->rect.left, psy = sy + top->rect.top; /* screen coordinates for MSG.pt */
+    int on_bar = !cap && top->enabled && sy < top->client.top && aw_menu_height(top) > 0;
+    aw_menubar_hover(on_bar ? top->hwnd : NULL, top->menu, psx, psy);
     aw_win *target = cap ? cap : child_hit(top, sx, sy);
     if (!target) return;
     if (!cap && q->hover != target->hwnd) {
@@ -638,6 +649,10 @@ static void motion_event(aw_plat_event *ev)
         q->hover_y = psy;
     }
     if (!target->enabled) return;
+    if (on_bar) {
+        aw_post_input(target, 0x00A0 /* WM_NCMOUSEMOVE */, 5 /* HTMENU */, MAKELONG(psx, psy), ev->time, psx, psy);
+        return;
+    }
     int cx0, cy0;
     aw_win_client_origin(target, &cx0, &cy0);
     aw_post_input(target, WM_MOUSEMOVE, mk_keys(ev->mods), MAKELONG(sx - cx0, sy - cy0), ev->time, psx, psy);
@@ -645,6 +660,7 @@ static void motion_event(aw_plat_event *ev)
 
 static void leave_top(aw_win *top)
 {
+    aw_menubar_hover(NULL, NULL, 0, 0);
     aw_queue *q = queue_of(top);
     aw_win *old = from(q->hover);
     if (old && old->tracking_leave) {

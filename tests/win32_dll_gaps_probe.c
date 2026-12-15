@@ -145,6 +145,60 @@ static void test_advapi(void)
         free(tu);
         CloseHandle(tok);
     }
+    if (sd) {
+        BOOL sacl_present = TRUE, sacl_defaulted = TRUE;
+        PACL sacl = (PACL)1;
+        CHECK(GetSecurityDescriptorSacl(sd, &sacl_present, &sacl, &sacl_defaulted) && !sacl_present && sacl == NULL &&
+                  !sacl_defaulted,
+              "GetSecurityDescriptorSacl of the user descriptor");
+    }
+    BYTE aclbuf[64];
+    PACL empty = (PACL)aclbuf;
+    CHECK(InitializeAcl(empty, 32, ACL_REVISION) && empty->AclRevision == ACL_REVISION && empty->AclSize == 32 &&
+              empty->AceCount == 0 && aclbuf[8] == 0,
+          "InitializeAcl builds an empty ACL");
+    CHECK(!InitializeAcl(empty, 4, ACL_REVISION) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "InitializeAcl rejects a short buffer");
+    CHECK(!InitializeAcl(empty, 32, 7) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "InitializeAcl rejects an unknown revision");
+    SECURITY_DESCRIPTOR absd;
+    CHECK(InitializeSecurityDescriptor(&absd, SECURITY_DESCRIPTOR_REVISION) &&
+              SetSecurityDescriptorDacl(&absd, TRUE, empty, FALSE),
+          "absolute security descriptor with an ACL");
+    BOOL dacl_present = FALSE, dacl_defaulted = TRUE;
+    PACL got_dacl = NULL;
+    CHECK(GetSecurityDescriptorDacl(&absd, &dacl_present, &got_dacl, &dacl_defaulted) && dacl_present &&
+              got_dacl == empty && !dacl_defaulted,
+          "GetSecurityDescriptorDacl reads it back");
+    void *acep = (void *)1;
+    CHECK(!GetAce(empty, 0, &acep) && acep == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
+          "GetAce on an empty ACL");
+    BYTE ksd[256];
+    DWORD ksd_len = 0, ksd_need = 0;
+    CHECK(GetKernelObjectSecurity(GetCurrentProcess(),
+                                  OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                  ksd, sizeof ksd, &ksd_len) &&
+              ksd_len > 0 && ksd_len <= sizeof ksd,
+          "GetKernelObjectSecurity");
+    CHECK(!GetKernelObjectSecurity(GetCurrentProcess(),
+                                   OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                   NULL, 0, &ksd_need) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && ksd_need == ksd_len,
+          "GetKernelObjectSecurity size query");
+    CHECK(SetKernelObjectSecurity(GetCurrentProcess(), DACL_SECURITY_INFORMATION, ksd),
+          "SetKernelObjectSecurity");
+    DWORD label_len = 0;
+    CHECK(GetKernelObjectSecurity(GetCurrentProcess(), LABEL_SECURITY_INFORMATION, ksd, sizeof ksd, &label_len) &&
+              label_len > 20,
+          "GetKernelObjectSecurity label information");
+    BOOL label_sacl_present = FALSE, label_defaulted = TRUE;
+    PACL label_sacl = NULL;
+    CHECK(GetSecurityDescriptorSacl(ksd, &label_sacl_present, &label_sacl, &label_defaulted) && label_sacl_present &&
+              label_sacl && label_sacl->AceCount == 1,
+          "label descriptor has a SACL");
+    void *ace0 = NULL;
+    CHECK(GetAce(label_sacl, 0, &ace0) && ace0 && *(BYTE *)ace0 == 0x11,
+          "GetAce finds the mandatory label ACE");
     if (sd)
         LocalFree(sd);
     CHECK(SetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, NULL, NULL, NULL, NULL) ==

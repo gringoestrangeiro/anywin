@@ -57,7 +57,7 @@ static struct moveable *find_moveable(void *h)
 
 static void *alloc_mem(DWORD flags, SIZE_T bytes)
 {
-    void *p = (flags & GMEM_ZEROINIT) ? calloc(1, bytes ? bytes : 1) : malloc(bytes ? bytes : 1);
+    void *p = aw_heap_new(bytes, (flags & GMEM_ZEROINIT) != 0);
     if (!p) {
         fail(ERR_NOT_ENOUGH_MEMORY);
         return NULL;
@@ -146,33 +146,27 @@ static void *realloc_mem(void *h, SIZE_T bytes, DWORD flags)
         return fail(ERR_INVALID_HANDLE), NULL;
     if (flags & GMEM_MODIFY)
         return h;
-    SIZE_T want = bytes ? bytes : 1;
     pthread_mutex_lock(&mem_lock);
     struct moveable *m = find_moveable(h);
     if (m) {
-        void *p = realloc(m->ptr, want);
+        void *p = aw_heap_resize(m->ptr, bytes, (flags & GMEM_ZEROINIT) != 0);
         if (!p) {
             pthread_mutex_unlock(&mem_lock);
             return fail(ERR_NOT_ENOUGH_MEMORY), NULL;
         }
-        if ((flags & GMEM_ZEROINIT) && want > m->size)
-            memset((char *)p + m->size, 0, want - m->size);
         m->ptr = p;
         m->size = bytes;
         pthread_mutex_unlock(&mem_lock);
         return h;
     }
     pthread_mutex_unlock(&mem_lock);
-    SIZE_T old = malloc_usable_size(h);
-    if (want <= old) /* fits in place */
+    if (aw_heap_resize_in_place(h, bytes, (flags & GMEM_ZEROINIT) != 0))
         return h;
     if (!(flags & GMEM_MOVEABLE))
         return fail(ERR_NOT_ENOUGH_MEMORY), NULL;
-    void *p = realloc(h, want);
+    void *p = aw_heap_resize(h, bytes, (flags & GMEM_ZEROINIT) != 0);
     if (!p)
         return fail(ERR_NOT_ENOUGH_MEMORY), NULL;
-    if (flags & GMEM_ZEROINIT)
-        memset((char *)p + old, 0, want - old);
     return p;
 }
 
@@ -181,7 +175,7 @@ API(kernel32, HGLOBAL, GlobalReAlloc, (HGLOBAL h, SIZE_T bytes, DWORD flags)) { 
 API(kernel32, HGLOBAL, GlobalFree, (HGLOBAL h)) { return free_mem(h); }
 API(kernel32, LPVOID, GlobalLock, (HGLOBAL h)) { return lock_mem(h); }
 API(kernel32, BOOL, GlobalUnlock, (HGLOBAL h)) { return unlock_mem(h); }
-/* Size of a global block: the requested size for GMEM_MOVEABLE handles, the usable heap size otherwise */
+/* Size of a global block: the size asked for */
 API(kernel32, SIZE_T, GlobalSize, (HGLOBAL h))
 {
     if (!h)
@@ -190,7 +184,7 @@ API(kernel32, SIZE_T, GlobalSize, (HGLOBAL h))
     struct moveable *m = find_moveable(h);
     SIZE_T n = m ? m->size : 0;
     pthread_mutex_unlock(&mem_lock);
-    return m ? n : malloc_usable_size(h);
+    return m ? n : aw_heap_size(h);
 }
 API(kernel32, HLOCAL, LocalAlloc, (DWORD flags, SIZE_T bytes)) { return alloc_mem(flags, bytes); }
 API(kernel32, HLOCAL, LocalReAlloc, (HLOCAL h, SIZE_T bytes, DWORD flags)) { return realloc_mem(h, bytes, flags); }
@@ -213,8 +207,7 @@ API(kernel32, SIZE_T, HeapSize, (HANDLE heap, DWORD flags, const void *mem))
     (void)flags;
     if (!mem)
         return fail(ERR_INVALID_PARAMETER), (SIZE_T)-1;
-    /* the C allocator does not keep the requested size; the usable size is at least that */
-    return malloc_usable_size((void *)mem);
+    return aw_heap_size(mem);
 }
 
 /* MEMORYSTATUS: all sizes are SIZE_T on x64 */

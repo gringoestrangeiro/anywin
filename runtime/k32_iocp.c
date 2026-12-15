@@ -35,6 +35,8 @@ struct packet {
     struct packet *next;
     uint64_t key, bytes;
     void *ov;
+    uint32_t internal; /* NTSTATUS of an overlapped I/O completion (0 for posted packets) */
+    DWORD error;       /* Win32 error equivalent, 0 on success */
 };
 
 struct iocp {
@@ -68,7 +70,23 @@ static int io_handle_valid(HANDLE h)
     return fd >= 0 && fd < 1 << 20 && fcntl(fd, F_GETFD) >= 0;
 }
 
-static void post_packet(struct iocp *q, uint64_t key, uint64_t bytes, void *ov)
+/* The Win32 error an NTSTATUS in OVERLAPPED.Internal maps to. The statuses this runtime completes
+ * overlapped I/O with are the pipe and cancellation ones below; the rest is ERROR_GEN_FAILURE. */
+DWORD aw_ntstatus_to_win(uint32_t status)
+{
+    switch (status) {
+    case 0: return 0;
+    case 0xC0000120u: return 995; /* STATUS_CANCELLED -> ERROR_OPERATION_ABORTED */
+    case 0xC000014Bu: return 109; /* STATUS_PIPE_BROKEN -> ERROR_BROKEN_PIPE */
+    case 0xC00000B0u: return 233; /* STATUS_PIPE_DISCONNECTED -> ERROR_PIPE_NOT_CONNECTED */
+    case 0xC000000Du: return 87;  /* STATUS_INVALID_PARAMETER */
+    case 0xC0000005u: return 998; /* STATUS_ACCESS_VIOLATION */
+    case 0xC0000001u: return 31;  /* STATUS_UNSUCCESSFUL -> ERROR_GEN_FAILURE */
+    default: return 31;
+    }
+}
+
+static void post_packet(struct iocp *q, uint64_t key, uint64_t bytes, void *ov, uint32_t internal, DWORD error)
 {
     struct packet *p = calloc(1, sizeof *p);
     if (!p)
@@ -76,6 +94,8 @@ static void post_packet(struct iocp *q, uint64_t key, uint64_t bytes, void *ov)
     p->key = key;
     p->bytes = bytes;
     p->ov = ov;
+    p->internal = internal;
+    p->error = error;
     pthread_mutex_lock(&q->m);
     if (q->tail)
         q->tail->next = p;
@@ -115,7 +135,7 @@ void aw_iocp_complete(HANDLE file, void *ov, uint32_t status, uint64_t bytes)
         q = iocp_get(port);
     pthread_mutex_unlock(&assoc_lock);
     if (q)
-        post_packet(q, key, bytes, ov);
+        post_packet(q, key, bytes, ov, status, status ? aw_ntstatus_to_win(status) : 0);
 }
 
 void aw_iocp_associate(HANDLE file, HANDLE iocp, uint64_t key)
@@ -262,7 +282,12 @@ API(kernel32, BOOL, GetQueuedCompletionStatus,
         *key = (ULONG_PTR)p->key;
     if (ov)
         *ov = p->ov;
+    DWORD err = p->error;
     free(p);
+    if (err) {
+        aw_set_last_error(err);
+        return FALSE;
+    }
     aw_set_last_error(0);
     return TRUE;
 }
@@ -305,7 +330,7 @@ API(kernel32, BOOL, GetQueuedCompletionStatusEx,
         OVERLAPPED_ENTRY_L *e = &entries[n++];
         e->key = (ULONG_PTR)p->key;
         e->ov = p->ov;
-        e->internal = p->ov ? AW_OV_STATUS(p->ov) : 0;
+        e->internal = (ULONG_PTR)p->internal;
         e->bytes = (DWORD)p->bytes;
         free(p);
     }
@@ -320,7 +345,7 @@ API(kernel32, BOOL, PostQueuedCompletionStatus, (HANDLE port, DWORD bytes, ULONG
     struct iocp *q = iocp_get(port);
     if (!q)
         return (aw_set_last_error(ERR_INVALID_HANDLE), FALSE);
-    post_packet(q, (uint64_t)key, bytes, ov);
+    post_packet(q, (uint64_t)key, bytes, ov, 0, 0);
     aw_set_last_error(0);
     return TRUE;
 }

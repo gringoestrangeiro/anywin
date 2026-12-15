@@ -1,6 +1,6 @@
-/* anywin - popup menus: TrackPopupMenu(Ex), the popup window class "#32768", and the menu loop.
- * Work package G subset (S6). The menu bar hooks (aw_menubar_*) stay deferred and owner-draw items
- * are not supported (no WM_MEASUREITEM/WM_DRAWITEM). */
+/* anywin - popup menus: TrackPopupMenu(Ex), the popup window class "#32768", and the menu loop, which
+ * also tracks a window's menu bar (aw_menubar_track; menu_bar.c lays the bar out and paints it).
+ * Work package G subset (S6). MF_OWNERDRAW items are measured and drawn by the owner window. */
 #include "menu_int.h"
 #include <wctype.h>
 
@@ -11,6 +11,12 @@
 #ifndef WM_CANCELMODE
 #define WM_CANCELMODE 0x001F
 #endif
+#ifndef WM_LBUTTONDBLCLK
+#define WM_LBUTTONDBLCLK 0x0203
+#endif
+#define MP_DT_SINGLELINE 0x0020
+#define MP_DT_NOCLIP 0x0100
+extern int WINAPI __aw_user32_DrawTextW(HDC, LPCWSTR, int, RECT *, UINT);
 #define WM_NCLBUTTONDOWN 0x00A1
 #define WM_NCRBUTTONDOWN 0x00A4
 #define MP_WP(lo, hi) ((WPARAM)((((UINT)(hi)) << 16) | (((UINT)(lo)) & 0xFFFF)))
@@ -25,6 +31,11 @@
 #define MP_ARROW_COL 24    /* room for the submenu arrow on the right */
 #define MP_MIN_W 120
 #define MP_SEP_H 7
+#define MP_OD_PAD 16       /* what a popup adds to the width an owner-draw item asks for */
+#define MP_WM_DRAWITEM 0x002B
+#define MP_WM_MEASUREITEM 0x002C
+extern int WINAPI __aw_gdi32_SaveDC(HDC);
+extern BOOL WINAPI __aw_gdi32_RestoreDC(HDC, int);
 
 #define MP_RGB(r, g, b) ((COLORREF)((r) | ((g) << 8) | ((b) << 16)))
 #define MP_C_BG MP_RGB(255, 255, 255)
@@ -56,6 +67,10 @@ typedef struct mp_state {
     HGDIOBJ font;
     int text_h;
     int screen_w, screen_h;
+    HMENU bar;        /* tracking the owner's menu bar; NULL for TrackPopupMenu */
+    int bar_sel;      /* highlighted bar item or -1 */
+    int dropped;      /* moving along the bar opens the popups */
+    int close_on_up;  /* the open bar item was pressed again */
 } mp_state;
 
 static mp_state *g_mp;
@@ -88,7 +103,7 @@ static int mp_caption(const WCHAR *src, WCHAR *out, int cap, const WCHAR **accel
 }
 
 /* the character of the first mnemonic (&x), lower-cased, or 0 */
-static WCHAR mp_mnemonic(const WCHAR *src)
+WCHAR aw_menu_mnemonic(const WCHAR *src)
 {
     for (const WCHAR *p = src; p && *p; p++) {
         if (*p == '\t')
@@ -124,18 +139,37 @@ static int item_height(const mp_state *s, const aw_mitem *it)
 
 static int item_selectable(const aw_mitem *it) { return !item_is_sep(it); }
 
+/* WM_MEASUREITEM to the owner of the menu */
+static void item_measure(const mp_state *s, const aw_mitem *it, int *w, int *h)
+{
+    AW_MEASUREITEMSTRUCT mi = {ODT_MENU, 0, it->id, 0, (UINT)*h, it->data};
+    if (s->owner)
+        __aw_user32_SendMessageW(s->owner, MP_WM_MEASUREITEM, 0, (LPARAM)&mi);
+    *w = (int)mi.itemWidth;
+    *h = (int)mi.itemHeight;
+}
+
 /* Computes the item tops and the popup size of menu m. Caller frees the ytop array. */
 static int mp_layout(mp_state *s, aw_menu *m, mp_level *L)
 {
     L->ytop = malloc(((size_t)m->n + 1) * sizeof *L->ytop);
     if (!L->ytop)
         return 0;
-    int tw = 0, aw = 0, y = MP_PAD;
+    int tw = 0, aw = 0, odw = 0, y = MP_PAD;
     WCHAR buf[512];
     for (int i = 0; i < m->n; i++) {
         const aw_mitem *it = &m->it[i];
         L->ytop[i] = y;
-        y += item_height(s, it);
+        int ih = item_height(s, it);
+        if (it->fType & MFT_OWNERDRAW) {
+            int iw = 0;
+            item_measure(s, it, &iw, &ih);
+            if (iw + MP_OD_PAD > odw)
+                odw = iw + MP_OD_PAD;
+            y += ih;
+            continue;
+        }
+        y += ih;
         if (item_is_sep(it) || !it->text)
             continue;
         const WCHAR *acc = NULL;
@@ -154,6 +188,8 @@ static int mp_layout(mp_state *s, aw_menu *m, mp_level *L)
     L->n = m->n;
     L->h = y + MP_PAD;
     int w = MP_TEXT_X + tw + (aw ? MP_ACCEL_GAP + aw : 0) + MP_ARROW_COL;
+    if (odw > w)
+        w = odw;
     L->w = w < MP_MIN_W ? MP_MIN_W : w;
     return 1;
 }
@@ -227,6 +263,23 @@ static void mp_paint(mp_state *s, mp_level *L, HDC dc)
         int disabled = (it->fState & MFS_GRAYED) != 0;
         int sel = (i == L->sel);
         COLORREF tc = disabled ? MP_C_GRAY : MP_C_TEXT;
+        if (it->fType & MFT_OWNERDRAW) { /* the owner draws all of it, the highlight included */
+            AW_DRAWITEMSTRUCT di = {ODT_MENU, 0, it->id, ODA_DRAWENTIRE, 0, (HWND)L->menu, dc,
+                                    {2, top, L->w - 2, bot}, it->data};
+            di.itemState = (sel ? ODS_SELECTED : 0) | (disabled ? 0x0006 /* GRAYED | DISABLED */ : 0) |
+                           ((it->fState & MFS_CHECKED) ? 0x0008 /* ODS_CHECKED */ : 0);
+            int saved = __aw_gdi32_SaveDC(dc);
+            __aw_gdi32_SetBkColor(dc, sel ? MP_C_SEL : MP_C_BG);
+            __aw_gdi32_SetTextColor(dc, sel && !disabled ? MP_C_SEL_TEXT : tc);
+            if (s->owner)
+                __aw_user32_SendMessageW(s->owner, MP_WM_DRAWITEM, 0, (LPARAM)&di);
+            __aw_gdi32_RestoreDC(dc, saved);
+            if (!(m = aw_menu_get(L->menu)))
+                return;
+            if (i < m->n && m->it[i].popup)
+                paint_arrow(dc, L->w - 4, (top + bot) / 2, sel && !disabled ? MP_C_SEL_TEXT : tc);
+            continue;
+        }
         if (sel) {
             if (disabled)
                 fill_rect(dc, 2, top, L->w - 2, bot, MP_C_SEL_GRAY);
@@ -241,8 +294,13 @@ static void mp_paint(mp_state *s, mp_level *L, HDC dc)
         int ty = top + (bot - top - s->text_h) / 2;
         __aw_gdi32_SetTextColor(dc, tc);
         if (it->text) {
-            int n = mp_caption(it->text, buf, 512, &acc);
-            __aw_gdi32_TextOutW(dc, MP_TEXT_X, ty, buf, n);
+            mp_caption(it->text, buf, 512, &acc);
+            int n = 0; /* DrawText underlines the mnemonic; the accelerator text follows the tab */
+            while (it->text[n] && it->text[n] != '\t')
+                n++;
+            RECT tr = {MP_TEXT_X, ty, L->w, ty + s->text_h};
+            if (n)
+                __aw_user32_DrawTextW(dc, it->text, n, &tr, MP_DT_SINGLELINE | MP_DT_NOCLIP);
         }
         if (acc && *acc) {
             int an = (int)aw_wcslen(acc);
@@ -384,7 +442,8 @@ static int push_level(mp_state *s, HMENU menu, int x, int y, int from_item)
     }
     L->x = x;
     L->y = y;
-    L->hwnd = __aw_user32_CreateWindowExW(0x00000080 /* WS_EX_TOOLWINDOW */, AW_MENU_CLASS, NULL, 0x80000000L /* WS_POPUP */,
+    /* WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE: clicking in a menu leaves the owner active */
+    L->hwnd = __aw_user32_CreateWindowExW(0x08000080, AW_MENU_CLASS, NULL, 0x80000000L /* WS_POPUP */,
                                           x, y, L->w, L->h, NULL, NULL, NULL, NULL);
     if (!L->hwnd) {
         free(L->ytop);
@@ -395,8 +454,13 @@ static int push_level(mp_state *s, HMENU menu, int x, int y, int from_item)
     __aw_user32_ShowWindow(L->hwnd, 4 /* SW_SHOWNOACTIVATE */);
     __aw_user32_SetCapture(L->hwnd);
     __aw_user32_InvalidateRect(L->hwnd, NULL, TRUE);
-    notify_owner(s, WM_INITMENUPOPUP, (WPARAM)menu, MAKELONG(from_item, 0));
     return 1;
+}
+
+/* WM_INITMENUPOPUP comes before the popup is measured: the owner may fill the menu then */
+static void init_popup(mp_state *s, HMENU menu, int from_item)
+{
+    notify_owner(s, WM_INITMENUPOPUP, (WPARAM)menu, MAKELONG(from_item, 0));
 }
 
 static int first_selectable(const mp_level *L)
@@ -422,9 +486,14 @@ static void open_sub(mp_state *s, int item)
         return;
     if (s->nlev > k + 1)
         return;
+    if (m->it[item].fState & MFS_GRAYED)
+        return;
     HMENU sub = m->it[item].sub;
+    if (!aw_menu_get(sub))
+        return;
+    init_popup(s, sub, item);
     aw_menu *sm = aw_menu_get(sub);
-    if (!sm)
+    if (!sm || s->nlev != k + 1)
         return;
     int sw = s->screen_w, sh = s->screen_h;
     /* size of the submenu is needed for placement: lay it out through a temporary level */
@@ -516,10 +585,160 @@ static int button_activates(mp_state *s, UINT msg)
     return right;
 }
 
+/* ---------------------------------------------------------------- the menu bar */
+static void place_top(mp_state *s, const mp_level *L, int *x, int *y, UINT align, const RECT *excl);
+
+/* opens a first-level popup at (x, y), moved to stay on screen */
+static int open_first(mp_state *s, HMENU menu, int x, int y, UINT align, const RECT *excl, int from_item)
+{
+    mp_level probe;
+    memset(&probe, 0, sizeof probe);
+    aw_menu *m = aw_menu_get(menu);
+    if (!m || !mp_layout(s, m, &probe))
+        return 0;
+    place_top(s, &probe, &x, &y, align, excl);
+    free(probe.ytop);
+    return push_level(s, menu, x, y, from_item);
+}
+
+static const aw_mitem *bar_item(const mp_state *s, int item)
+{
+    aw_menu *m = aw_menu_get(s->bar);
+    return m && item >= 0 && item < m->n ? &m->it[item] : NULL;
+}
+
+static void bar_notify_select(mp_state *s, int mouse)
+{
+    const aw_mitem *it = bar_item(s, s->bar_sel);
+    if (!it)
+        return;
+    UINT f = MF_HILITE | (it->popup ? MF_POPUP : 0) | (mouse ? MF_MOUSESELECT : 0);
+    notify_owner(s, WM_MENUSELECT, MP_WP(it->popup ? (UINT)s->bar_sel : it->id, f), (LPARAM)s->bar);
+}
+
+/* closes every popup; the bar stays in menu mode, with the mouse captured by the owner */
+static void bar_close_popup(mp_state *s)
+{
+    if (s->nlev) {
+        close_above(s, -1);
+        __aw_user32_SetCapture(s->owner);
+    }
+}
+
+static void bar_open_popup(mp_state *s, int select_first)
+{
+    const aw_mitem *it = bar_item(s, s->bar_sel);
+    RECT r;
+    if (s->nlev || !it || !it->popup || (it->fState & MFS_GRAYED) || !aw_menu_get(it->sub))
+        return;
+    HMENU sub = it->sub;
+    if (!aw_bar_item_rect(s->owner, s->bar, s->bar_sel, &r))
+        return;
+    init_popup(s, sub, s->bar_sel);
+    if (!open_first(s, sub, r.left, r.bottom, 0, &r, s->bar_sel))
+        return;
+    s->dropped = 1;
+    if (select_first) {
+        mp_level *L = &s->lev[0];
+        L->sel = first_selectable(L);
+        notify_select(s, L, L->sel, 0);
+    }
+}
+
+static void bar_select(mp_state *s, int item, int open, int mouse, int select_first)
+{
+    if (item != s->bar_sel) {
+        bar_close_popup(s);
+        s->bar_sel = item;
+        aw_bar_set_selected(s->owner, item);
+        bar_notify_select(s, mouse);
+    }
+    if (open)
+        bar_open_popup(s, select_first);
+}
+
+static void bar_move(mp_state *s, int dir)
+{
+    aw_menu *m = aw_menu_get(s->bar);
+    if (!m || !m->n)
+        return;
+    int i = s->bar_sel;
+    for (int tries = 0; tries < m->n; tries++) {
+        i = ((i + dir) % m->n + m->n) % m->n;
+        if (item_selectable(&m->it[i])) {
+            bar_select(s, i, s->dropped, 0, 1);
+            return;
+        }
+    }
+}
+
+static void bar_mouse(mp_state *s, UINT msg, int sx, int sy)
+{
+    int item = aw_bar_item_at(s->owner, s->bar, sx, sy);
+    const aw_mitem *it = bar_item(s, item);
+    if (it && !item_selectable(it))
+        item = -1;
+    switch (msg) {
+    case WM_MOUSEMOVE:
+        if (item >= 0 && item != s->bar_sel)
+            bar_select(s, item, s->dropped, 1, 0);
+        break;
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+        if (item < 0)
+            end_menu(s, 0);
+        else if (item == s->bar_sel && s->nlev)
+            s->close_on_up = 1;
+        else {
+            s->dropped = 1;
+            bar_select(s, item, 1, 1, 0);
+        }
+        break;
+    case WM_LBUTTONUP:
+    case WM_RBUTTONUP:
+        if (item >= 0 && item == s->bar_sel) {
+            if (s->close_on_up)
+                end_menu(s, 0);
+            else if (!it->popup && !(it->fState & MFS_GRAYED))
+                end_menu(s, it->id);
+        }
+        s->close_on_up = 0;
+        break;
+    default:
+        break;
+    }
+}
+
+/* a mnemonic typed while no popup is open; returns 0 when no bar item has it */
+static int bar_char(mp_state *s, WCHAR c)
+{
+    aw_menu *m = aw_menu_get(s->bar);
+    WCHAR want = (WCHAR)towlower(c);
+    for (int i = 0; m && i < m->n; i++) {
+        const aw_mitem *it = &m->it[i];
+        if (!it->text || item_is_sep(it) || aw_menu_mnemonic(it->text) != want)
+            continue;
+        int popup = it->popup, grayed = (it->fState & MFS_GRAYED) != 0;
+        UINT id = it->id;
+        s->dropped = 1;
+        bar_select(s, i, 1, 0, 1);
+        if (!popup && !grayed)
+            end_menu(s, id);
+        return 1;
+    }
+    if ((__aw_user32_SendMessageW(s->owner, WM_MENUCHAR, MP_WP(c, 0), (LPARAM)s->bar) >> 16 & 0xFFFF) == 1)
+        end_menu(s, 0); /* MNC_CLOSE */
+    return 0;
+}
+
 static void mouse_event(mp_state *s, UINT msg, int sx, int sy)
 {
     int item;
     int k = mp_hit(s, sx, sy, &item);
+    if (s->bar && k < 0) {
+        bar_mouse(s, msg, sx, sy);
+        return;
+    }
     switch (msg) {
     case WM_MOUSEMOVE:
         if (k >= 0 && item >= 0)
@@ -576,9 +795,49 @@ static void move_sel(mp_state *s, int dir)
     }
 }
 
-static void key_event(mp_state *s, UINT vk)
+/* the keys that move along or leave the menu bar; returns 0 for the popup's own keys */
+static int bar_key(mp_state *s, UINT vk)
 {
     int top = s->nlev - 1;
+    if (top < 0) {
+        const aw_mitem *it = bar_item(s, s->bar_sel);
+        if (vk == 0x25 /* VK_LEFT */)
+            bar_move(s, -1);
+        else if (vk == 0x27 /* VK_RIGHT */)
+            bar_move(s, 1);
+        else if (vk == 0x1B /* VK_ESCAPE */)
+            end_menu(s, 0);
+        else if (vk == 0x26 /* VK_UP */ || vk == 0x28 /* VK_DOWN */ || vk == 0x0D /* VK_RETURN */) {
+            if (it && it->popup)
+                bar_open_popup(s, 1);
+            else if (it && vk == 0x0D && !(it->fState & MFS_GRAYED))
+                end_menu(s, it->id);
+        }
+        return 1;
+    }
+    mp_level *L = &s->lev[top];
+    aw_menu *m = aw_menu_get(L->menu);
+    int on_popup = m && L->sel >= 0 && L->sel < m->n && m->it[L->sel].popup;
+    if (vk == 0x25 /* VK_LEFT */ && top == 0)
+        bar_move(s, -1);
+    else if (vk == 0x27 /* VK_RIGHT */ && !on_popup)
+        bar_move(s, 1);
+    else if (vk == 0x1B /* VK_ESCAPE */ && top == 0) {
+        s->dropped = 0;
+        bar_close_popup(s);
+        bar_notify_select(s, 0);
+    } else
+        return 0;
+    return 1;
+}
+
+static void key_event(mp_state *s, UINT vk)
+{
+    if (s->bar && bar_key(s, vk))
+        return;
+    int top = s->nlev - 1;
+    if (top < 0)
+        return;
     mp_level *L = &s->lev[top];
     aw_menu *m = aw_menu_get(L->menu);
     switch (vk) {
@@ -637,6 +896,11 @@ static void key_event(mp_state *s, UINT vk)
 static void char_event(mp_state *s, WCHAR c)
 {
     int top = s->nlev - 1;
+    if (top < 0) {
+        if (s->bar && c >= 0x20)
+            bar_char(s, c);
+        return;
+    }
     mp_level *L = &s->lev[top];
     aw_menu *m = aw_menu_get(L->menu);
     if (!m || c < 0x20)
@@ -646,7 +910,7 @@ static void char_event(mp_state *s, WCHAR c)
     for (int i = 0; i < m->n; i++) {
         if (!m->it[i].text || item_is_sep(&m->it[i]))
             continue;
-        if (mp_mnemonic(m->it[i].text) == want) {
+        if (aw_menu_mnemonic(m->it[i].text) == want) {
             matches++;
             if (first < 0)
                 first = i;
@@ -695,7 +959,11 @@ static void hover_timer(mp_state *s, HWND h)
 static void menu_loop(mp_state *s)
 {
     AW_MSG m;
+    int was_active = s->owner && __aw_user32_GetActiveWindow() == s->owner;
     while (!s->done) {
+        if (s->bar && (!__aw_user32_IsWindow(s->owner) ||
+                       (was_active && __aw_user32_GetActiveWindow() != s->owner)))
+            break;
         if (!__aw_user32_GetMessageW(&m, NULL, 0, 0)) {
             __aw_user32_PostQuitMessage((int)m.wParam);
             break;
@@ -703,16 +971,25 @@ static void menu_loop(mp_state *s)
         switch (m.message) {
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
-            __aw_user32_TranslateMessage(&m);
+            /* no WM_CHAR for Return and Escape: it would reach the window once the menu has gone */
+            if (m.wParam != 0x0D && m.wParam != 0x1B)
+                __aw_user32_TranslateMessage(&m);
             if (m.message == WM_KEYDOWN)
                 key_event(s, (UINT)m.wParam);
             else if (m.wParam == 0x79 /* VK_F10 */ || m.wParam == 0x12 /* VK_MENU */)
                 end_menu(s, 0);
+            else
+                key_event(s, (UINT)m.wParam);
             break;
         case WM_CHAR:
+        case WM_SYSCHAR:
             char_event(s, (WCHAR)m.wParam);
             break;
-        case WM_SYSCHAR:
+        case WM_KEYUP:
+        case WM_SYSKEYUP:
+            break;
+        case WM_LBUTTONDBLCLK: /* the second press, when the capture window takes double clicks */
+            mouse_event(s, WM_LBUTTONDOWN, m.pt.x, m.pt.y);
             break;
         case WM_MOUSEMOVE:
         case WM_LBUTTONDOWN:
@@ -778,65 +1055,113 @@ static void place_top(mp_state *s, const mp_level *L, int *x, int *y, UINT align
         *y = 0;
 }
 
+static int mp_init(mp_state *s, HWND owner, UINT flags)
+{
+    aw_user_init();
+    if (!aw_display)
+        return 0;
+    memset(s, 0, sizeof *s);
+    s->owner = owner;
+    s->flags = flags;
+    s->bar_sel = -1;
+    aw_menus_register();
+    plat_screen_size(&s->screen_w, &s->screen_h);
+    s->mdc = __aw_gdi32_CreateCompatibleDC(NULL);
+    if (!s->mdc)
+        return 0;
+    s->font = __aw_gdi32_GetStockObject(17 /* DEFAULT_GUI_FONT */);
+    __aw_gdi32_SelectObject(s->mdc, s->font);
+    SIZE sz;
+    if (__aw_gdi32_GetTextExtentPoint32W(s->mdc, u"Ag", 2, &sz) && sz.cy > 0)
+        s->text_h = (int)sz.cy;
+    else
+        s->text_h = 16;
+    return 1;
+}
+
+/* tear down: submenus first, then the top level; the owner sees the menu go away */
+static void mp_finish(mp_state *s)
+{
+    kill_hover(s);
+    __aw_user32_ReleaseCapture();
+    close_above(s, -1);
+    if (s->bar)
+        aw_bar_set_selected(s->owner, -1);
+    notify_owner(s, WM_MENUSELECT, MP_WP(0, 0xFFFF), 0);
+    notify_owner(s, MP_WM_EXITMENULOOP, s->bar ? FALSE : TRUE, 0);
+    __aw_gdi32_DeleteDC(s->mdc);
+}
+
 /* Runs the menu. Returns 0 when the menu could not be shown, 1 otherwise; *cmd gets the choice. */
 static int track_popup(HMENU hMenu, UINT flags, int x, int y, HWND owner, const RECT *excl, UINT *cmd)
 {
     *cmd = 0;
-    aw_user_init();
-    if (!aw_menu_get(hMenu) || !aw_display)
-        return 0;
     mp_state s;
-    memset(&s, 0, sizeof s);
-    s.owner = owner;
-    s.flags = flags;
-    aw_menus_register();
-    plat_screen_size(&s.screen_w, &s.screen_h);
-    s.mdc = __aw_gdi32_CreateCompatibleDC(NULL);
-    if (!s.mdc)
+    if (!aw_menu_get(hMenu) || !mp_init(&s, owner, flags))
         return 0;
-    s.font = __aw_gdi32_GetStockObject(17 /* DEFAULT_GUI_FONT */);
-    __aw_gdi32_SelectObject(s.mdc, s.font);
-    SIZE sz;
-    if (__aw_gdi32_GetTextExtentPoint32W(s.mdc, u"Ag", 2, &sz) && sz.cy > 0)
-        s.text_h = (int)sz.cy;
-    else
-        s.text_h = 16;
-    /* the top level is laid out first so that it can be placed on screen */
-    mp_level probe;
-    memset(&probe, 0, sizeof probe);
-    if (!mp_layout(&s, aw_menu_get(hMenu), &probe)) {
-        __aw_gdi32_DeleteDC(s.mdc);
-        return 0;
-    }
-    place_top(&s, &probe, &x, &y, flags, excl);
-    free(probe.ytop);
-
     mp_state *saved = g_mp; /* a menu may be shown while another one is tracking */
     g_mp = &s;
-    notify_owner(&s, MP_WM_ENTERMENULOOP, 0, 0);
+    notify_owner(&s, MP_WM_ENTERMENULOOP, TRUE, 0);
     notify_owner(&s, WM_INITMENU, (WPARAM)hMenu, 0);
-    if (push_level(&s, hMenu, x, y, 0))
+    init_popup(&s, hMenu, 0);
+    if (open_first(&s, hMenu, x, y, flags, excl, 0))
         menu_loop(&s);
-    /* tear down: submenus first, then the top level; the owner sees the menu go away */
-    kill_hover(&s);
-    __aw_user32_ReleaseCapture();
-    while (s.nlev > 1) {
-        int top = s.nlev - 1;
-        HMENU closing = s.lev[top].menu;
-        level_destroy(&s, top);
-        s.nlev--;
-        notify_owner(&s, WM_UNINITMENUPOPUP, (WPARAM)closing, 0);
-    }
-    if (s.nlev == 1) {
-        level_destroy(&s, 0);
-        s.nlev = 0;
-    }
-    notify_owner(&s, WM_MENUSELECT, MP_WP(0, 0xFFFF), 0);
-    notify_owner(&s, MP_WM_EXITMENULOOP, 0, 0);
+    mp_finish(&s);
     g_mp = saved;
-    __aw_gdi32_DeleteDC(s.mdc);
     *cmd = s.cmd;
     return 1;
+}
+
+/* The menu bar of hwnd, opened by a click at (x, y) in window coordinates (vk = 0), or from the
+ * keyboard (x = y = -1): vk is the mnemonic character typed with Alt, or 0 for Alt / F10 alone. */
+void aw_menubar_track(HWND hwnd, HMENU menu, int x, int y, int vk)
+{
+    mp_state s;
+    aw_menu *m = aw_menu_get(menu);
+    RECT wr;
+    if (!m || !m->n || (g_mp && g_mp->bar) || !__aw_user32_IsWindowEnabled(hwnd) ||
+        !__aw_user32_GetWindowRect(hwnd, &wr))
+        return;
+    int mouse = x >= 0 || y >= 0;
+    if (mouse && aw_bar_item_at(hwnd, menu, wr.left + x, wr.top + y) < 0)
+        return;
+    if (!mp_init(&s, hwnd, 0))
+        return;
+    s.bar = menu;
+    mp_state *saved = g_mp;
+    g_mp = &s;
+    notify_owner(&s, MP_WM_ENTERMENULOOP, FALSE, 0);
+    notify_owner(&s, WM_INITMENU, (WPARAM)menu, 0);
+    __aw_user32_SetCapture(hwnd);
+    if (mouse) {
+        bar_mouse(&s, WM_LBUTTONDOWN, wr.left + x, wr.top + y);
+    } else if (vk) {
+        if (!bar_char(&s, (WCHAR)vk))
+            s.done = 1;
+    } else {
+        s.bar_sel = -1;
+        bar_move(&s, 1);
+    }
+    menu_loop(&s);
+    mp_finish(&s);
+    g_mp = saved;
+    if (s.cmd)
+        __aw_user32_PostMessageW(hwnd, WM_COMMAND, s.cmd, 0);
+}
+
+int aw_popup_item_rect(HMENU menu, UINT item, RECT *screen)
+{
+    for (int k = 0; g_mp && k < g_mp->nlev; k++) {
+        const mp_level *L = &g_mp->lev[k];
+        if (L->menu != menu || item >= (UINT)L->n)
+            continue;
+        screen->left = L->x + 2;
+        screen->right = L->x + L->w - 2;
+        screen->top = L->y + L->ytop[item];
+        screen->bottom = L->y + L->ytop[item + 1];
+        return 1;
+    }
+    return 0;
 }
 
 API(user32, BOOL, TrackPopupMenu, (HMENU hMenu, UINT uFlags, int x, int y, int nReserved, HWND hWnd, const RECT *prcRect))

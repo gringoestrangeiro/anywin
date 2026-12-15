@@ -1,5 +1,6 @@
 /* kernel32: handle table, threads and synchronization */
 #include "aw.h"
+#include <fcntl.h>
 #include "k32.h"
 #include <dirent.h>
 #include <errno.h>
@@ -24,6 +25,7 @@ struct aw_object {
     char *path;
     int delete_on_close;
     int image; /* mapping: CreateFileMapping(SEC_IMAGE), views are image views (k32_mapimage.c) */
+    DWORD access; /* mapping: granted section access mask (SECTION_QUERY/MAP_READ/...) */
     /* waitable */
     int signaled;
     int manual_reset;
@@ -138,6 +140,59 @@ aw_object *aw_handle_object(HANDLE h)
     return handles[v / 4];
 }
 
+/* Put an object at a specific handle value (inherited across CreateProcess); 0 when the slot is taken
+ * or the value is not a handle. */
+int aw_handle_install(HANDLE h, aw_object *o)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (v & 3 || v / 4 >= MAX_HANDLES || !v || !o)
+        return 0;
+    rt_lock(&handle_lock);
+    if (handles[v / 4]) {
+        rt_unlock(&handle_lock);
+        return 0;
+    }
+    handles[v / 4] = o;
+    rt_unlock(&handle_lock);
+    return 1;
+}
+
+/* A file or mapping handle received from another process: takes ownership of fd on success. */
+HANDLE aw_handle_import(int type, int fd, DWORD access, int inherit, int image, uint64_t size)
+{
+    if ((type != H_FILE && type != H_MAPPING) || fd < 0)
+        return NULL;
+    aw_object *o = aw_object_new(type);
+    if (!o)
+        return NULL;
+    aw_obj_set_fd(o, fd);
+    if (type == H_MAPPING) {
+        *aw_obj_ext(o) = (void *)(uintptr_t)size;
+        *aw_obj_image(o) = image;
+        *aw_obj_access(o) = access;
+    }
+    *aw_obj_inherit(o) = inherit ? 1 : 0;
+    HANDLE h = aw_handle_alloc(type, o);
+    if (!h)
+        free(o);
+    return h;
+}
+
+/* The handles marked inheritable (HANDLE_FLAG_INHERIT) that CreateProcess passes to a child. */
+int aw_handle_list_inheritable(HANDLE *out, int max)
+{
+    int n = 0;
+    rt_lock(&handle_lock);
+    for (int i = 1; i < MAX_HANDLES; i++)
+        if (handles[i] && handles[i]->inherit) {
+            if (out && n < max)
+                out[n] = (HANDLE)(uintptr_t)(i * 4);
+            n++;
+        }
+    rt_unlock(&handle_lock);
+    return n;
+}
+
 void *aw_handle_get(HANDLE h, int type)
 {
     aw_object *o = aw_handle_object(h);
@@ -170,6 +225,7 @@ void **aw_obj_ext(aw_object *o) { return &o->ext; }
 char **aw_obj_path(aw_object *o) { return &o->path; }
 int *aw_obj_delete_on_close(aw_object *o) { return &o->delete_on_close; }
 int *aw_obj_image(aw_object *o) { return &o->image; }
+DWORD *aw_obj_access(aw_object *o) { return &o->access; }
 int *aw_obj_console(aw_object *o) { return &o->console; }
 int *aw_obj_inherit(aw_object *o) { return &o->inherit; }
 
@@ -244,6 +300,73 @@ API(kernel32, BOOL, DuplicateHandle,
         extern HANDLE aw_current_thread_handle(void);
         src = aw_current_thread_handle();
     }
+    if (!tp) { /* close a handle in the source process (only valid with DUPLICATE_CLOSE_SOURCE) */
+        if (!(options & 1)) {
+            aw_set_last_error(87);
+            return FALSE;
+        }
+        int cr = aw_child_close_handle(sp, src);
+        if (cr == 1) {
+            if (dst)
+                *dst = NULL;
+            return TRUE;
+        }
+        if (cr == 0)
+            return FALSE;
+        if (aw_process_is_self(sp)) {
+            BOOL ok = __aw_kernel32_CloseHandle(src);
+            if (ok && dst)
+                *dst = NULL;
+            return ok;
+        }
+        aw_set_last_error(6);
+        return FALSE;
+    }
+    if (aw_process_is_child(sp)) {
+        /* source is a child process started here: fetch its handle into this process */
+        HANDLE h = NULL;
+        int cr = aw_child_export_handle(sp, src, access, inherit, options, &h);
+        if (cr != 1)
+            return cr == 0 ? FALSE : (aw_set_last_error(6), FALSE);
+        if (aw_process_is_self(tp)) {
+            if (dst)
+                *dst = h;
+            return TRUE;
+        }
+        if (aw_process_is_child(tp)) {
+            HANDLE cross = NULL;
+            int r2 = aw_child_duplicate_handle(tp, h, access, inherit, options & ~1u, &cross);
+            __aw_kernel32_CloseHandle(h);
+            if (r2 == 1) {
+                if (dst)
+                    *dst = cross;
+                return TRUE;
+            }
+            return FALSE;
+        }
+        __aw_kernel32_CloseHandle(h);
+        aw_set_last_error(6);
+        return FALSE;
+    }
+    if (!aw_process_is_self(sp)) {
+        aw_set_last_error(6);
+        return FALSE;
+    }
+    {
+        HANDLE cross = NULL;
+        int cr = aw_child_duplicate_handle(tp, src, access, inherit, options, &cross);
+        if (cr == 1) {
+            if (dst)
+                *dst = cross;
+            return TRUE;
+        }
+        if (cr == 0)
+            return FALSE;
+    }
+    if (!aw_process_is_self(tp)) {
+        aw_set_last_error(6);
+        return FALSE;
+    }
     if ((intptr_t)src == -1) {
         if (dst)
             *dst = src;
@@ -254,9 +377,32 @@ API(kernel32, BOOL, DuplicateHandle,
         aw_set_last_error(6);
         return FALSE;
     }
-    rt_lock(&handle_lock);
-    o->refs++;
-    rt_unlock(&handle_lock);
+    aw_object *copy = NULL;
+    if (o->type == H_MAPPING) {
+        DWORD orig = o->access ? o->access : 0x1f;
+        DWORD want = (options & 2 /* DUPLICATE_SAME_ACCESS */) ? orig : access;
+        if (want & ~orig) {
+            aw_set_last_error(5); /* ERROR_ACCESS_DENIED */
+            return FALSE;
+        }
+        copy = aw_object_new(H_MAPPING);
+        int fd = o->fd >= 0 ? fcntl(o->fd, F_DUPFD_CLOEXEC, 0) : -1;
+        if (!copy || (o->fd >= 0 && fd < 0)) {
+            free(copy);
+            aw_set_last_error(8);
+            return FALSE;
+        }
+        aw_obj_set_fd(copy, fd);
+        *aw_obj_ext(copy) = *aw_obj_ext(o);
+        *aw_obj_image(copy) = *aw_obj_image(o);
+        copy->access = want ? want : orig;
+        copy->inherit = inherit ? 1 : 0;
+        o = copy;
+    } else {
+        rt_lock(&handle_lock);
+        o->refs++;
+        rt_unlock(&handle_lock);
+    }
     HANDLE h = NULL;
     rt_lock(&handle_lock);
     for (int i = 1; i < MAX_HANDLES; i++)
@@ -266,6 +412,11 @@ API(kernel32, BOOL, DuplicateHandle,
             break;
         }
     rt_unlock(&handle_lock);
+    if (!h && copy) {
+        if (copy->fd >= 0)
+            close(copy->fd);
+        free(copy);
+    }
     if (dst)
         *dst = h;
     if (options & 1) /* DUPLICATE_CLOSE_SOURCE */
@@ -1799,9 +1950,24 @@ static void futex_wait(volatile int *addr, int val, const struct timespec *rel)
 }
 static void futex_wake(volatile int *addr, int n) { syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); }
 
-/* CRITICAL_SECTION layout (x64, 40 bytes):
- *  0 DebugInfo, 8 LockCount, 12 RecursionCount, 16 OwningThread, 24 LockSemaphore, 32 SpinCount
- * We use LockSemaphore's low 32 bits as futex word. */
+/* ---- critical sections -------------------------------------------------------------------
+ * CRITICAL_SECTION (x64 40 bytes, x86 24): DebugInfo, LockCount, RecursionCount, OwningThread,
+ * LockSemaphore, SpinCount. OwningThread, RecursionCount and LockCount (-1 free, 0 held) keep their
+ * Windows meaning. The low 32 bits of LockSemaphore are the futex lock word in normal mode
+ * (0 free, 1 held, 2 held and a thread may be sleeping).
+ *
+ * x86-64 adds lock biasing. A section is biased to the first thread that enters it: that thread
+ * then enters and leaves it with plain stores, no atomic instruction. The high 32 bits of
+ * LockSemaphore hold the bias (BIAS_NONE before first use, the owner's thread serial, BIAS_REVOKING
+ * or BIAS_NORMAL), the high 32 bits of SpinCount the "bias owner holds it" flag (cs_held).
+ * The owner enters by storing held = 1 and then re-reading the bias; a second thread revokes by
+ * storing BIAS_REVOKING and then running membarrier(), which puts a full barrier into every
+ * running thread of the process, so at least one of the two sees the other's store (asymmetric
+ * Dekker). Once held is seen 0 with the bias revoked, the section is in normal mode for good.
+ * A section only one thread ever uses never pays an atomic; one used by several threads pays one
+ * revocation (a membarrier system call) and then behaves as a normal futex lock.
+ * The fast paths make no calls: an ms_abi function that calls a SysV one must save xmm6-15.
+ * ANYWIN_CS_BIAS=0 disables biasing; it is also off when membarrier is unavailable. */
 typedef struct {
     void *DebugInfo;
     LONG LockCount;
@@ -1810,8 +1976,235 @@ typedef struct {
     HANDLE LockSemaphore;
     ULONG_PTR SpinCount;
 } CRITICAL_SECTION;
+_Static_assert(sizeof(CRITICAL_SECTION) == (AW_X86 ? 24 : 40), "CRITICAL_SECTION layout");
+
+#if AW_X86
+#define CS_BIAS 0
+#define CS_SLOW __attribute__((noinline))
+#else
+#define CS_BIAS 1
+#define CS_SLOW __attribute__((noinline, ms_abi)) /* tail-called from the ms_abi fast paths */
+#endif
+#define CS_LIKELY(x) __builtin_expect(!!(x), 1)
+#define CS_UNLIKELY(x) __builtin_expect(!!(x), 0)
 
 static volatile int *cs_word(CRITICAL_SECTION *cs) { return (volatile int *)&cs->LockSemaphore; }
+static DWORD cs_spin_get(CRITICAL_SECTION *cs) { return *(volatile DWORD *)&cs->SpinCount; }
+static void cs_spin_set(CRITICAL_SECTION *cs, DWORD v) { *(volatile DWORD *)&cs->SpinCount = v; }
+
+/* per-thread identity (start.c): the tid for OwningThread and a serial that is never reused */
+static unsigned cs_serial_next;
+#define SERIAL_MAX 0xFFFFFFF0u
+#define SERIAL_NOBIAS 0xFFFFFFFCu /* serials ran out: this thread never owns a bias */
+static void cs_thread_init(void)
+{
+    aw_current_tid();
+    if (aw_tls_serial == AW_SERIAL_UNSET) {
+        unsigned s = __atomic_add_fetch(&cs_serial_next, 1, __ATOMIC_RELAXED);
+        aw_tls_serial = s <= SERIAL_MAX ? s : SERIAL_NOBIAS;
+    }
+}
+
+static void cs_take(CRITICAL_SECTION *cs, DWORD me)
+{
+    cs->OwningThread = (HANDLE)(uintptr_t)me;
+    /* two immediate stores (merged, -mcmodel=large turns them into a load from a constant pool) */
+    *(volatile LONG *)&cs->RecursionCount = 1;
+    *(volatile LONG *)&cs->LockCount = 0;
+}
+
+#if CS_BIAS
+#include <linux/membarrier.h>
+#define BIAS_NONE 0u
+#define BIAS_REVOKING 0xFFFFFFFEu
+#define BIAS_NORMAL 0xFFFFFFFFu
+static volatile unsigned *cs_bias(CRITICAL_SECTION *cs) { return (volatile unsigned *)&cs->LockSemaphore + 1; }
+static volatile int *cs_held(CRITICAL_SECTION *cs) { return (volatile int *)&cs->SpinCount + 1; }
+
+/* biasing is used only once membarrier(PRIVATE_EXPEDITED) is registered: a revocation needs it */
+static int cs_bias_state; /* 0 not decided, 1 on, -1 off */
+static int cs_bias_on(void)
+{
+    int st = __atomic_load_n(&cs_bias_state, __ATOMIC_ACQUIRE);
+    if (st)
+        return st > 0;
+    const char *e = getenv("ANYWIN_CS_BIAS");
+    int ok = !(e && e[0] == '0');
+    if (ok) {
+        long q = syscall(SYS_membarrier, MEMBARRIER_CMD_QUERY, 0, 0);
+        ok = q > 0 && (q & MEMBARRIER_CMD_PRIVATE_EXPEDITED) &&
+             syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0;
+    }
+    __atomic_store_n(&cs_bias_state, ok ? 1 : -1, __ATOMIC_RELEASE);
+    return ok;
+}
+
+/* a SuspendThread that landed in cs_bias_try's window, delivered now */
+static CS_SLOW void cs_susp_deferred(void)
+{
+    rt_suspend_deferred = 0;
+    susp_reraise();
+}
+
+/* The bias owner (ser) enters with plain stores; 0 when a revocation is under way. Between held = 1
+ * and the bias test the thread half-holds the section: a revoker waits for it. On Windows entering
+ * is one atomic instruction, so a suspended thread (a garbage collector stops threads anywhere and
+ * then takes locks) holds the section or does not. The window counts as a runtime lock section, so
+ * a suspend request that lands in it is delivered just after (see rt_lock). */
+static inline int cs_bias_try(CRITICAL_SECTION *cs, DWORD ser)
+{
+    rt_locks++;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    *cs_held(cs) = 1;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST); /* the revoker's membarrier is the hardware half */
+    int ok = *cs_bias(cs) == ser;
+    if (CS_LIKELY(ok))
+        cs_take(cs, aw_tls_tid);
+    else
+        *cs_held(cs) = 0;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (CS_UNLIKELY(--rt_locks == 0 && rt_suspend_deferred))
+        cs_susp_deferred();
+    return ok;
+}
+
+/* held was seen 0 after BIAS_REVOKING was visible (by the owner itself, or by a thread that ran
+ * membarrier after seeing it): finish the revocation */
+static void cs_bias_settle(CRITICAL_SECTION *cs)
+{
+    unsigned rev = BIAS_REVOKING;
+    if (__atomic_compare_exchange_n(cs_bias(cs), &rev, BIAS_NORMAL, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+        futex_wake((volatile int *)cs_bias(cs), INT_MAX);
+}
+static CS_SLOW void cs_bias_settle_slow(CRITICAL_SECTION *cs) { cs_bias_settle(cs); }
+
+/* b: another thread's serial, or BIAS_REVOKING. Revokes the bias; with wait, returns once the section
+ * is in normal mode (or b was stale), else it may still be BIAS_REVOKING (the owner holds it and
+ * finishes the revocation when it leaves). */
+static void cs_bias_revoke(CRITICAL_SECTION *cs, unsigned b, int wait)
+{
+    if (b != BIAS_REVOKING &&
+        !__atomic_compare_exchange_n(cs_bias(cs), &b, BIAS_REVOKING, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+        return;
+    if (syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) != 0)
+        aw_fatal("membarrier failed while revoking a critical section bias");
+    if (*cs_held(cs) == 0) {
+        cs_bias_settle(cs);
+        return;
+    }
+    if (aw_itrace_on)
+        aw_itrace("sync: critical section %p bias revoked while its owner holds it", (void *)cs);
+    while (wait && *cs_bias(cs) == BIAS_REVOKING)
+        futex_wait((volatile int *)cs_bias(cs), (int)BIAS_REVOKING, NULL);
+}
+
+/* the section in normal mode, the bias owner entered it (1), or the caller must retry (0); with
+ * try, a section the bias owner holds returns -1 instead of waiting */
+static int cs_bias_resolve(CRITICAL_SECTION *cs, int try)
+{
+    DWORD ser = aw_tls_serial;
+    for (;;) {
+        unsigned b = *cs_bias(cs);
+        if (b == BIAS_NORMAL)
+            return 0;
+        if (b == ser) {
+            if (*cs_held(cs)) {
+                cs->RecursionCount++;
+                return 1;
+            }
+            if (cs_bias_try(cs, ser))
+                return 1;
+            cs_bias_settle(cs);
+            continue;
+        }
+        if (b == BIAS_NONE) {
+            unsigned nb = ser <= SERIAL_MAX && cs_bias_on() ? ser : BIAS_NORMAL;
+            __atomic_compare_exchange_n(cs_bias(cs), &b, nb, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+            continue;
+        }
+        cs_bias_revoke(cs, b, !try);
+        if (try && *cs_bias(cs) == BIAS_REVOKING)
+            return -1;
+    }
+}
+#endif
+
+/* Spin only when the program asked for it (InitializeCriticalSectionAndSpinCount; the MSVC CRT asks
+ * for 4000), never on a single CPU. A default spin was measured to halve the throughput of a busy
+ * section: the leaving thread no longer takes it straight back, the line moves between spinners. */
+static int cs_ncpu;
+static unsigned cs_spin_for(CRITICAL_SECTION *cs)
+{
+    unsigned s = cs_spin_get(cs) & 0x00ffffffu; /* the top byte holds RTL_CRITICAL_SECTION_FLAG_* */
+    if (!s)
+        return 0;
+    if (!cs_ncpu)
+        cs_ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    return cs_ncpu > 1 ? (s > 20000 ? 20000 : s) : 0;
+}
+
+static CS_SLOW void cs_enter_slow(CRITICAL_SECTION *cs)
+{
+    cs_thread_init();
+#if CS_BIAS
+    if (cs_bias_resolve(cs, 0))
+        return;
+#endif
+    DWORD me = aw_tls_tid;
+    if ((DWORD)(uintptr_t)cs->OwningThread == me) {
+        cs->RecursionCount++;
+        return;
+    }
+    volatile int *w = cs_word(cs);
+    int c = 0;
+    if (!__atomic_compare_exchange_n(w, &c, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        /* spin a little: the owner is usually about to leave, and a futex sleep costs far more */
+        for (unsigned i = 0, n = cs_spin_for(cs); i < n; i++) {
+            __builtin_ia32_pause();
+            c = *w;
+            if (c == 0 && __atomic_compare_exchange_n(w, &c, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                goto got;
+        }
+        double t0 = aw_itrace_on ? it_ms() : 0;
+        if (c != 2)
+            c = __atomic_exchange_n(w, 2, __ATOMIC_ACQUIRE);
+        while (c != 0) {
+            futex_wait(w, 2, NULL);
+            c = __atomic_exchange_n(w, 2, __ATOMIC_ACQUIRE);
+        }
+        if (aw_itrace_on && it_ms() - t0 > 2)
+            aw_itrace("sync: EnterCriticalSection %p blocked %.2f ms (owner %lu), from %p", (void *)cs, it_ms() - t0,
+                      (unsigned long)(uintptr_t)cs->OwningThread, __builtin_return_address(0));
+    }
+got:
+    cs_take(cs, me);
+}
+
+static CS_SLOW BOOL cs_try_slow(CRITICAL_SECTION *cs)
+{
+    cs_thread_init();
+#if CS_BIAS
+    int r = cs_bias_resolve(cs, 1);
+    if (r)
+        return r > 0;
+#endif
+    DWORD me = aw_tls_tid;
+    if ((DWORD)(uintptr_t)cs->OwningThread == me) {
+        cs->RecursionCount++;
+        return TRUE;
+    }
+    int c = 0;
+    if (!__atomic_compare_exchange_n(cs_word(cs), &c, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return FALSE;
+    cs_take(cs, me);
+    return TRUE;
+}
+
+static CS_SLOW void cs_leave_wake(CRITICAL_SECTION *cs)
+{
+    *cs_word(cs) = 0;
+    futex_wake(cs_word(cs), 1);
+}
 
 API(kernel32, void, InitializeCriticalSection, (CRITICAL_SECTION * cs))
 {
@@ -1821,7 +2214,7 @@ API(kernel32, void, InitializeCriticalSection, (CRITICAL_SECTION * cs))
 API(kernel32, BOOL, InitializeCriticalSectionAndSpinCount, (CRITICAL_SECTION * cs, DWORD spin))
 {
     __aw_kernel32_InitializeCriticalSection(cs);
-    cs->SpinCount = spin;
+    cs_spin_set(cs, spin);
     return TRUE;
 }
 API(kernel32, BOOL, InitializeCriticalSectionEx, (CRITICAL_SECTION * cs, DWORD spin, DWORD flags))
@@ -1830,62 +2223,102 @@ API(kernel32, BOOL, InitializeCriticalSectionEx, (CRITICAL_SECTION * cs, DWORD s
 }
 API(kernel32, DWORD, SetCriticalSectionSpinCount, (CRITICAL_SECTION * cs, DWORD spin))
 {
-    DWORD old = (DWORD)cs->SpinCount;
-    cs->SpinCount = spin;
+    DWORD old = cs_spin_get(cs);
+    cs_spin_set(cs, spin);
     return old;
 }
 API(kernel32, void, DeleteCriticalSection, (CRITICAL_SECTION * cs)) {}
 
 API(kernel32, void, EnterCriticalSection, (CRITICAL_SECTION * cs))
 {
-    DWORD me = aw_current_tid();
+#if CS_BIAS
+    DWORD ser = aw_tls_serial;
+    unsigned b = *cs_bias(cs);
+    if (CS_LIKELY(b == ser)) { /* biased to this thread: no atomic instruction */
+        if (*cs_held(cs)) {
+            cs->RecursionCount++;
+            return;
+        }
+        if (CS_LIKELY(cs_bias_try(cs, ser)))
+            return;
+        cs_enter_slow(cs);
+        return;
+    }
+    if (CS_UNLIKELY(b != BIAS_NORMAL)) {
+        cs_enter_slow(cs);
+        return;
+    }
+#endif
+    DWORD me = aw_tls_tid;
+    if (CS_UNLIKELY(!me)) {
+        cs_enter_slow(cs);
+        return;
+    }
     if ((DWORD)(uintptr_t)cs->OwningThread == me) {
         cs->RecursionCount++;
         return;
     }
-    volatile int *w = cs_word(cs);
-    int c = __sync_val_compare_and_swap(w, 0, 1);
-    if (c != 0) {
-        if (c != 2)
-            c = __sync_lock_test_and_set(w, 2);
-        double t0 = aw_itrace_on ? it_ms() : 0;
-        while (c != 0) {
-            futex_wait(w, 2, NULL);
-            c = __sync_lock_test_and_set(w, 2);
-        }
-        if (aw_itrace_on && it_ms() - t0 > 2)
-            aw_itrace("sync: EnterCriticalSection %p blocked %.2f ms (owner %lu), from %p", (void *)cs, it_ms() - t0,
-                      (unsigned long)(uintptr_t)cs->OwningThread, __builtin_return_address(0));
+    int z = 0;
+    if (CS_LIKELY(__atomic_compare_exchange_n(cs_word(cs), &z, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))) {
+        cs_take(cs, me);
+        return;
     }
-    cs->OwningThread = (HANDLE)(uintptr_t)me;
-    cs->RecursionCount = 1;
-    cs->LockCount = 0;
+    cs_enter_slow(cs);
 }
 API(kernel32, BOOL, TryEnterCriticalSection, (CRITICAL_SECTION * cs))
 {
-    DWORD me = aw_current_tid();
+#if CS_BIAS
+    DWORD ser = aw_tls_serial;
+    unsigned b = *cs_bias(cs);
+    if (CS_LIKELY(b == ser)) {
+        if (*cs_held(cs)) {
+            cs->RecursionCount++;
+            return TRUE;
+        }
+        if (CS_LIKELY(cs_bias_try(cs, ser)))
+            return TRUE;
+        return cs_try_slow(cs);
+    }
+    if (CS_UNLIKELY(b != BIAS_NORMAL))
+        return cs_try_slow(cs);
+#endif
+    DWORD me = aw_tls_tid;
+    if (CS_UNLIKELY(!me))
+        return cs_try_slow(cs);
     if ((DWORD)(uintptr_t)cs->OwningThread == me) {
         cs->RecursionCount++;
         return TRUE;
     }
-    if (__sync_val_compare_and_swap(cs_word(cs), 0, 1) != 0)
+    int z = 0;
+    if (!__atomic_compare_exchange_n(cs_word(cs), &z, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
         return FALSE;
-    cs->OwningThread = (HANDLE)(uintptr_t)me;
-    cs->RecursionCount = 1;
-    cs->LockCount = 0;
+    cs_take(cs, me);
     return TRUE;
 }
 API(kernel32, void, LeaveCriticalSection, (CRITICAL_SECTION * cs))
 {
-    if (--cs->RecursionCount > 0)
+    LONG r = cs->RecursionCount - 1;
+    if (r > 0) {
+        cs->RecursionCount = r;
         return;
-    cs->OwningThread = 0;
-    cs->LockCount = -1;
-    volatile int *w = cs_word(cs);
-    if (__sync_fetch_and_sub(w, 1) != 1) {
-        *w = 0;
-        futex_wake(w, 1);
     }
+    cs->OwningThread = 0;
+    *(volatile LONG *)&cs->LockCount = -1;
+    *(volatile LONG *)&cs->RecursionCount = 0;
+#if CS_BIAS
+    /* a hold by the bias owner: the bias names this thread (it is not written while the section stays
+     * biased, so this test does not wait on a store), or a revocation began while the owner held it */
+    DWORD ser = aw_tls_serial;
+    if (CS_LIKELY(*cs_bias(cs) == ser) || *cs_held(cs)) {
+        *cs_held(cs) = 0;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (CS_UNLIKELY(*cs_bias(cs) != ser)) /* a revocation waits for this */
+            cs_bias_settle_slow(cs);
+        return;
+    }
+#endif
+    if (CS_UNLIKELY(__atomic_fetch_sub(cs_word(cs), 1, __ATOMIC_RELEASE) != 1))
+        cs_leave_wake(cs);
 }
 
 /* SRW locks: one pointer-sized word.  x86-64 (8 bytes) = {word, seq}.

@@ -380,6 +380,15 @@ API(kernel32, BOOL, CopyFileW, (const WCHAR *src, const WCHAR *dst, BOOL fail_if
 
 /* COPY_FILE_FAIL_IF_EXISTS is 1; the other flags (restartable, symlink and encryption options) do not
  * change how a plain file is copied here */
+API(kernel32, BOOL, CopyFileA, (const char *src, const char *dst, BOOL fail_if_exists))
+{
+    WCHAR *s = src ? aw_u2w(src, -1) : NULL, *d = dst ? aw_u2w(dst, -1) : NULL;
+    BOOL ok = __aw_kernel32_CopyFileW(s, d, fail_if_exists); /* NULL names: ERROR_INVALID_PARAMETER */
+    free(s);
+    free(d);
+    return ok;
+}
+
 API(kernel32, BOOL, CopyFileExW, (const WCHAR *src, const WCHAR *dst, COPY_PROGRESS progress, void *data,
                                   const BOOL *cancel, DWORD flags))
 {

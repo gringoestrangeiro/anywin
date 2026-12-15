@@ -136,6 +136,99 @@ API(advapi32, BOOL, SetSecurityDescriptorDacl, (void *sd, BOOL present, void *da
     return TRUE;
 }
 
+/* ACL header: AclRevision, Sbz1, AclSize, AceCount, Sbz2 (8 bytes) */
+API(advapi32, BOOL, InitializeAcl, (void *acl, DWORD len, DWORD rev))
+{
+    if (!acl || (rev != 2 && rev != 4) || len < 8 || len > 0xffff || (len & 3)) {
+        fail(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    uint8_t *a = acl;
+    memset(a, 0, len);
+    a[0] = (uint8_t)rev;
+    a[1] = 0;
+    *(WORD *)(a + 2) = (WORD)len;
+    *(WORD *)(a + 4) = 0;
+    *(WORD *)(a + 6) = 0;
+    return TRUE;
+}
+
+API(advapi32, BOOL, GetAce, (const void *acl, DWORD index, void **ace))
+{
+    if (!acl || !ace)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    *ace = NULL;
+    const uint8_t *a = acl;
+    WORD size = *(const WORD *)(a + 2), count = *(const WORD *)(a + 4);
+    if ((a[0] != 2 && a[0] != 4) || size < 8 || index >= count)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    DWORD off = 8;
+    for (DWORD i = 0; i <= index; i++) {
+        if (off + 4 > size || off + 4 > 0xffff)
+            return fail(ERR_INVALID_PARAMETER), FALSE;
+        WORD alen = *(const WORD *)(a + off + 2);
+        if (alen < 4 || off + alen > size)
+            return fail(ERR_INVALID_PARAMETER), FALSE;
+        if (i == index) {
+            *ace = (void *)(a + off);
+            return TRUE;
+        }
+        off += alen;
+    }
+    return fail(ERR_INVALID_PARAMETER), FALSE;
+}
+
+/* A self-relative descriptor has the 20-byte header with 32-bit offsets; an absolute one has the
+ * pointer-sized SECURITY_DESCRIPTOR fields (SD_L above). */
+typedef struct {
+    BYTE Revision, Sbz1;
+    WORD Control;
+    DWORD Owner, Group, Sacl, Dacl;
+} SD_REL;
+_Static_assert(sizeof(SD_REL) == 20, "SECURITY_DESCRIPTOR_RELATIVE");
+
+#define SE_SELF_RELATIVE 0x8000
+#define SE_SACL_PRESENT 0x0010
+#define SE_SACL_DEFAULTED 0x0020
+
+static int sd_get_acl(const void *sd, int which, BOOL *present, void **acl, BOOL *defaulted)
+{
+    if (!sd || ((const BYTE *)sd)[0] != SECURITY_DESCRIPTOR_REVISION)
+        return 0;
+    WORD control = *(const WORD *)((const BYTE *)sd + 2);
+    if (defaulted)
+        *defaulted = (control & (which == 1 ? SE_SACL_DEFAULTED : SE_DACL_DEFAULTED)) != 0;
+    void *p = NULL;
+    if (control & SE_SELF_RELATIVE) {
+        const SD_REL *r = sd;
+        DWORD off = which == 1 ? r->Sacl : r->Dacl;
+        if (off)
+            p = (uint8_t *)sd + off;
+    } else {
+        const SD_L *a = sd;
+        p = which == 1 ? a->Sacl : a->Dacl;
+    }
+    if (present)
+        *present = p != NULL;
+    if (acl)
+        *acl = p;
+    return 1;
+}
+
+API(advapi32, BOOL, GetSecurityDescriptorSacl, (const void *sd, BOOL *present, void **sacl, BOOL *defaulted))
+{
+    if (!present || !sacl || !defaulted || !sd_get_acl(sd, 1, present, sacl, defaulted))
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    return TRUE;
+}
+
+API(advapi32, BOOL, GetSecurityDescriptorDacl, (const void *sd, BOOL *present, void **dacl, BOOL *defaulted))
+{
+    if (!present || !dacl || !defaulted || !sd_get_acl(sd, 0, present, dacl, defaulted))
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    return TRUE;
+}
+
 API(advapi32, BOOL, SetSecurityDescriptorOwner, (void *sd, void *owner, BOOL defaulted))
 {
     SD_L *d = sd;
@@ -651,4 +744,88 @@ API(advapi32, BOOL, CreateProcessWithLogonW,
     /* logon sessions do not exist here; callers that ask for one get the call-not-implemented error */
     aw_set_last_error(120);
     return FALSE;
+}
+
+/* ---- kernel object security through the accessor API ------------------------------------- */
+/* The runtime has no per-object access model; a kernel object's security is the same effective
+ * user's descriptor GetSecurityInfo builds. GetKernelObjectSecurity writes that self-relative
+ * descriptor into the caller's buffer and reports the required size as Windows does. */
+#define SE_OWNER_DEFAULTED 0x0002
+#define SE_GROUP_DEFAULTED 0x0004
+API(advapi32, BOOL, GetKernelObjectSecurity, (HANDLE handle, DWORD info, void *sd, DWORD len, DWORD *needed))
+{
+    if (!needed || (handle != (HANDLE)(intptr_t)-1 && handle != INVALID_HANDLE_VALUE && !aw_handle_object(handle)))
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    const SID_L *sid = effective_user_sid();
+    DWORD sidlen = 8 + 4 * (DWORD)sid->SubAuthorityCount;
+    int want_owner = (info & 1) != 0, want_group = (info & 2) != 0;
+    int want_dacl = (info & 4) != 0, want_sacl = (info & (8 | 0x10)) != 0;
+    DWORD daclsize = 8 + 8 + sidlen; /* one allowed ACE for the user */
+    DWORD saclsize = 28;             /* one mandatory label ACE (medium integrity, no-write-up) */
+    DWORD size = 20;
+    DWORD off_owner = 0, off_group = 0, off_sacl = 0, off_dacl = 0;
+    if (want_owner) {
+        off_owner = size;
+        size += sidlen;
+    }
+    if (want_group) {
+        off_group = size;
+        size += sidlen;
+    }
+    if (want_sacl) {
+        off_sacl = size;
+        size += saclsize;
+    }
+    if (want_dacl) {
+        off_dacl = size;
+        size += daclsize;
+    }
+    *needed = size;
+    if (!sd || len < size)
+        return fail(ERR_INSUFFICIENT_BUFFER), FALSE;
+    uint8_t *out = sd;
+    memset(out, 0, size);
+    out[0] = SECURITY_DESCRIPTOR_REVISION;
+    WORD control = SE_SELF_RELATIVE;
+    if (want_dacl)
+        control |= SE_DACL_PRESENT | SE_DACL_AUTO_INHERITED;
+    if (want_sacl)
+        control |= SE_SACL_PRESENT;
+    memcpy(out + 2, &control, 2);
+    memcpy(out + 4, &off_owner, 4);
+    memcpy(out + 8, &off_group, 4);
+    memcpy(out + 12, &off_sacl, 4);
+    memcpy(out + 16, &off_dacl, 4);
+    if (want_owner)
+        memcpy(out + off_owner, sid, sidlen);
+    if (want_group)
+        memcpy(out + off_group, sid, sidlen);
+    if (want_dacl)
+        put_dacl(out + off_dacl, sid, sidlen);
+    if (want_sacl) {
+        uint8_t *sacl = out + off_sacl;
+        sacl[0] = ACL_REVISION;
+        *(WORD *)(sacl + 2) = (WORD)saclsize;
+        *(WORD *)(sacl + 4) = 1;
+        uint8_t *ace = sacl + 8;
+        ace[0] = 0x11; /* SYSTEM_MANDATORY_LABEL_ACE_TYPE */
+        ace[1] = 0;
+        *(WORD *)(ace + 2) = 20;
+        *(DWORD *)(ace + 4) = 1; /* SYSTEM_MANDATORY_LABEL_NO_WRITE_UP */
+        /* S-1-16-8192: Medium Mandatory Level */
+        ace[8] = SID_REVISION;
+        ace[9] = 1;
+        ace[10] = 0; ace[11] = 0; ace[12] = 0; ace[13] = 0; ace[14] = 0; ace[15] = 16;
+        *(DWORD *)(ace + 16) = 0x2000;
+    }
+    return TRUE;
+}
+
+API(advapi32, BOOL, SetKernelObjectSecurity, (HANDLE handle, DWORD info, const void *sd))
+{
+    (void)info;
+    if (!sd || (handle != (HANDLE)(intptr_t)-1 && handle != INVALID_HANDLE_VALUE && !aw_handle_object(handle)) ||
+        *(const BYTE *)sd != SECURITY_DESCRIPTOR_REVISION)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    return TRUE;
 }

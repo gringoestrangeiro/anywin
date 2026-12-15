@@ -641,7 +641,7 @@ static HRESULT WINAPI dev_GetDeviceData(DEV *d, DWORD objsize, uint8_t *out, DWO
 {
     ITRACE("dinput: GetDeviceData %s %p want %u", d->kind == KIND_MOUSE ? "mouse" : "keyboard", (void *)d, inout ? (unsigned)*inout : 0);
     /* DIDEVICEOBJECTDATA (24 bytes, x86 20: a UINT_PTR uAppData ends it) or the 16-byte DX3 one */
-    if (!inout || (objsize != (DWORD)(16 + sizeof(void *) + (sizeof(void *) == 8 ? 4 : 0)) && objsize != 16))
+    if (!inout || (objsize != (DWORD)(16 + sizeof(void *)) && objsize != 16))
         return E_INVALIDARG;
     pthread_mutex_lock(&g_mu);
     if (!d->acquired) {

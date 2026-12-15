@@ -1968,6 +1968,10 @@ int aw_seh_signal(int sig, siginfo_t *si, void *uc_)
         code = STATUS_ILLEGAL_INSTRUCTION;
         winsig = 4;
         break;
+    case SIGTRAP:
+        code = 0x80000003u; /* EXCEPTION_BREAKPOINT */
+        winsig = 5;
+        break;
     default:
         return 0;
     }
@@ -2080,6 +2084,7 @@ void aw_seh_init(void)
     sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGILL, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL);
+    sigaction(SIGTRAP, &sa, NULL);
 }
 
 

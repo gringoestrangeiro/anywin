@@ -30,6 +30,7 @@ runtime/user32_wnd.c
 runtime/user32_geom.c
 runtime/user32_msg.c
 runtime/user32_paint.c
+runtime/user32_draw.c
 runtime/user32_nc.c
 runtime/user32_input.c
 runtime/user32_icon.c
@@ -40,6 +41,7 @@ runtime/controls/static.c
 runtime/controls/edit.c
 runtime/controls/combo.c
 runtime/menu_popup.c
+runtime/menu_bar.c
 runtime/msgbox.c
 runtime/user32_scroll.c
 runtime/advapi32.c
@@ -153,6 +155,7 @@ runtime/bcrypt.c
 runtime/crypt32_msg.c
 runtime/ws2_addr.c
 runtime/ole32_stream.c
+runtime/ole32_ole.c
 runtime/shell32_misc.c
 runtime/shlwapi.c
 runtime/user32_hook.c
@@ -224,3 +227,22 @@ runtime/k32_stack.c
 runtime/k32_xstate.c
 runtime/k32_strtype.c
 runtime/ucrt_wconv.c
+
+# comctl32 image lists, toolbar and status bar
+runtime/controls/imagelist.c
+runtime/controls/toolbar.c
+runtime/controls/statusbar.c
+# Rewriting the resources of a PE file on disk
+runtime/k32_resupdate.c
+# Low addresses for 64-bit images without ASLR
+runtime/k32_lowmem.c
+# Heap blocks that report the requested size
+runtime/k32_atom.c
+runtime/k32_childimage.c
+runtime/k32_heap.c
+
+# DirectWrite font manager and glyph outlines
+runtime/dwrite.c
+# ntdll sections, virtual memory query and close
+runtime/ntdll_section.c
+runtime/k32_fileov.c

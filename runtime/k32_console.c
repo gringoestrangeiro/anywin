@@ -746,6 +746,94 @@ API(kernel32, BOOL, FillConsoleOutputAttribute, (HANDLE h, WORD attr, DWORD len,
     return TRUE;
 }
 
+typedef struct {
+    WCHAR ch; /* CHAR in the low byte for the A functions */
+    WORD attr;
+} CELL;
+
+typedef struct {
+    short left, top, right, bottom;
+} CONSOLE_RECT;
+
+/* Writes a rectangle of cells at its screen position; the cursor stays where it was. The terminal
+ * gets the characters only, not their attributes. */
+static BOOL write_cells(HANDLE h, const CELL *cells, DWORD size, DWORD from, CONSOLE_RECT *region, int wide)
+{
+    int cols = (short)(size & 0xFFFF), rows = (short)(size >> 16);
+    int bx = (short)(from & 0xFFFF), by = (short)(from >> 16);
+    if (!cells || !region || cols <= 0 || rows <= 0 || bx < 0 || by < 0 || region->left < 0 || region->top < 0)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    int w = region->right - region->left + 1, ht = region->bottom - region->top + 1;
+    if (w > cols - bx)
+        w = cols - bx;
+    if (ht > rows - by)
+        ht = rows - by;
+    for (int y = 0; y < ht && w > 0; y++) {
+        WCHAR line[512];
+        int n = w < 512 ? w : 512;
+        for (int x = 0; x < n; x++) {
+            WCHAR c = cells[(size_t)(by + y) * cols + bx + x].ch;
+            if (!wide)
+                c &= 0xFF;
+            line[x] = c < 32 ? ' ' : c;
+        }
+        char *u = aw_w2u(line, n);
+        char *seq = NULL;
+        int len = u ? asprintf(&seq, "\0337\033[%d;%dH%s\0338", region->top + y + 1, region->left + 1, u) : -1;
+        free(u);
+        if (len < 0)
+            return fail(8), FALSE;
+        int ok = emit_ansi(h, seq, (size_t)len);
+        free(seq);
+        if (!ok)
+            return FALSE;
+    }
+    region->right = (short)(region->left + (w > 0 ? w : 0) - 1);
+    region->bottom = (short)(region->top + (ht > 0 ? ht : 0) - 1);
+    return TRUE;
+}
+
+API(kernel32, BOOL, WriteConsoleOutputA, (HANDLE h, const CELL *cells, DWORD size, DWORD from, CONSOLE_RECT *region))
+{
+    return write_cells(h, cells, size, from, region, 0);
+}
+
+API(kernel32, BOOL, WriteConsoleOutputW, (HANDLE h, const CELL *cells, DWORD size, DWORD from, CONSOLE_RECT *region))
+{
+    return write_cells(h, cells, size, from, region, 1);
+}
+
+/* A terminal cannot read its cells back, so only the usual use is carried out: moving whole lines
+ * up (the rectangle's destination above it). Other moves succeed without changing the screen. */
+static BOOL scroll_lines(HANDLE h, const CONSOLE_RECT *r, DWORD dest)
+{
+    if (!r)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    int dx = (short)(dest & 0xFFFF), dy = (short)(dest >> 16);
+    int lines = r->top - dy;
+    if (r->left != 0 || dx != 0 || lines <= 0 || dy < 0 || r->bottom < r->top)
+        return aw_handle_get(h, H_FILE) ? TRUE : (fail(ERR_INVALID_HANDLE), FALSE);
+    char seq[64];
+    int n = snprintf(seq, sizeof seq, "\0337\033[%d;%dr\033[%dS\033[r\0338", dy + 1, r->bottom + 1, lines);
+    return emit_ansi(h, seq, (size_t)n) != 0;
+}
+
+API(kernel32, BOOL, ScrollConsoleScreenBufferA, (HANDLE h, const CONSOLE_RECT *r, const CONSOLE_RECT *clip,
+                                                 DWORD dest, const CELL *fill))
+{
+    (void)clip;
+    (void)fill;
+    return scroll_lines(h, r, dest);
+}
+
+API(kernel32, BOOL, ScrollConsoleScreenBufferW, (HANDLE h, const CONSOLE_RECT *r, const CONSOLE_RECT *clip,
+                                                 DWORD dest, const CELL *fill))
+{
+    (void)clip;
+    (void)fill;
+    return scroll_lines(h, r, dest);
+}
+
 API(kernel32, BOOL, FillConsoleOutputCharacterW, (HANDLE h, WCHAR ch, DWORD len, DWORD pos, DWORD *written))
 {
     if (written)
