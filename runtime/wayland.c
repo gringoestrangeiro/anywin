@@ -422,6 +422,10 @@ static void buf_free(struct wlbuf *buf) {
 
 /* Creates the shm storage for buf at width x height. */
 static int buf_alloc(struct wlbuf *buf, int width, int height) {
+    /* The pool size and the stride travel as int32 on the wire, so the whole buffer must fit in 2 GB.
+     * The product is taken in 64 bits: a 32-bit size_t (-m32) wraps, and on either width a wrapped size
+     * would map less memory than the window's pixels need. */
+    if (width < 1 || height < 1 || (uint64_t)width * 4 * (uint64_t)height > (uint64_t)INT32_MAX) return 0;
     size_t stride = (size_t)width * 4;
     size_t size = stride * (size_t)height;
     int fd = memfd_create("anywin-shm", MFD_CLOEXEC);
@@ -556,7 +560,8 @@ static int output_slot(struct wl_output *o) {
 static int transform_swaps_axes(int32_t t) { return t == 1 || t == 3 || t == 5 || t == 7; }
 
 static void screen_recompute(void) {
-    int32_t right = 0, bottom = 0;
+    int32_t left = 0, top = 0, right = 0, bottom = 0;
+    int any = 0;
     for (int i = 0; i < g_noutputs; i++) {
         int32_t sc = g_out_geom[i].scale > 0 ? g_out_geom[i].scale : 1;
         int32_t mw = g_out_geom[i].w, mh = g_out_geom[i].h;
@@ -569,11 +574,20 @@ static void screen_recompute(void) {
          * scale 2 report x = 0 and x = 1440, and the desktop is 2880 wide, not 2160). */
         int32_t ox = g_out_geom[i].x, oy = g_out_geom[i].y;
         int32_t ow = mw / sc, oh = mh / sc;
-        if (ox + ow > right) right = ox + ow;
-        if (oy + oh > bottom) bottom = oy + oh;
+        /* an output whose mode has not arrived yet has no size and says nothing about the desktop */
+        if (ow <= 0 || oh <= 0) continue;
+        /* the bounding box runs from the leftmost/topmost edge, which is not 0 when an output sits left of
+         * or above the origin; the size is right - left, not right */
+        if (!any || ox < left) left = ox;
+        if (!any || oy < top) top = oy;
+        if (!any || ox + ow > right) right = ox + ow;
+        if (!any || oy + oh > bottom) bottom = oy + oh;
+        any = 1;
     }
-    if (right > 0) W.screen_w = right;
-    if (bottom > 0) W.screen_h = bottom;
+    if (any) {
+        W.screen_w = right - left;
+        W.screen_h = bottom - top;
+    }
 }
 
 static void output_geometry(void *data, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph,
@@ -750,6 +764,10 @@ static void win_origin(struct wlwin *w, int *ox, int *oy) {
     for (struct wlwin *p = w; p; p = p->parent) {
         x += p->x;
         y += p->y;
+        /* Only a popup's x/y is relative to its parent.  A top-level's x/y is already a screen position,
+         * and a dialog keeps its owner as parent (for xdg_toplevel.set_parent): it must not inherit the
+         * owner's offset. */
+        if (p->kind != PLAT_WIN_POPUP) break;
     }
     *ox = x;
     *oy = y;
@@ -780,8 +798,12 @@ static void xdg_surface_configure(void *data, struct xdg_surface *xs, uint32_t s
         memset(&e, 0, sizeof e);
         e.type = PEV_CONFIGURE;
         e.win = w->id;
-        e.x = w->x;
-        e.y = w->y;
+        /* user32 takes x/y as the window's screen position (as the X11 backend reports it); a popup's
+         * own x/y is relative to its parent, so report the origin. */
+        int ox, oy;
+        win_origin(w, &ox, &oy);
+        e.x = ox;
+        e.y = oy;
         e.w = w->w;
         e.h = w->h;
         q_push(&e);
@@ -1741,6 +1763,14 @@ void wlplat_window_destroy(uint32_t win) {
     for (int i = 0; i < W.nwins; i++)
         if (W.wins[i]->parent == w) W.wins[i]->parent = NULL;
     q_purge(win); /* events still queued for this window must not reach user32 */
+    /* A confinement on this surface ends with the surface.  Its record must not outlive it: a new surface
+     * can be allocated at the same address, and ClipCursor() on that window would then return success
+     * for a confinement that is not there. */
+    if (W.confined_pointer && W.confined_surface == w->surface) {
+        zwp_confined_pointer_v1_destroy(W.confined_pointer);
+        W.confined_pointer = NULL;
+        W.confined_surface = NULL;
+    }
     if (w->popup) xdg_popup_destroy(w->popup);
     if (w->toplevel) xdg_toplevel_destroy(w->toplevel);
     if (w->xdg) xdg_surface_destroy(w->xdg);
@@ -1806,7 +1836,6 @@ void wlplat_window_move(uint32_t win, int x, int y, int w, int h) {
     if (!win_rec) return;
     int neww = w < 1 ? 1 : w;
     int newh = h < 1 ? 1 : h;
-    int moved = win_rec->x != x || win_rec->y != y;
     int resized = win_rec->w != neww || win_rec->h != newh;
     /* same parent-relative convention as wlplat_window_create, for the same reason */
     if (win_rec->kind == PLAT_WIN_POPUP && win_rec->parent) {
@@ -1815,6 +1844,8 @@ void wlplat_window_move(uint32_t win, int x, int y, int w, int h) {
         x -= pxx;
         y -= pyy;
     }
+    /* compared with the stored (parent-relative for a popup) position, so after the conversion above */
+    int moved = win_rec->x != x || win_rec->y != y;
     win_rec->x = x;
     win_rec->y = y;
     win_rec->w = neww;
@@ -2020,13 +2051,24 @@ static void win_stash_pending(struct wlwin *w, const aw_surface *s, const RECT *
     w->pending_copy.h = s->h;
     w->pending_copy.stride = s->w;
     w->pending_surf = &w->pending_copy;
-    if (r) w->pending_rect = *r;
+    RECT nr;
+    if (r) nr = *r;
     else {
-        w->pending_rect.left = 0;
-        w->pending_rect.top = 0;
-        w->pending_rect.right = s->w;
-        w->pending_rect.bottom = s->h;
+        nr.left = 0;
+        nr.top = 0;
+        nr.right = s->w;
+        nr.bottom = s->h;
     }
+    /* A paint that replaces a pending one keeps the damage of the paint it replaces: the compositor shows
+     * the last buffer it was given and only redraws what is damaged, so a region changed by the replaced
+     * paint would stay stale on screen. */
+    if (w->pending_put) {
+        if (w->pending_rect.left < nr.left) nr.left = w->pending_rect.left;
+        if (w->pending_rect.top < nr.top) nr.top = w->pending_rect.top;
+        if (w->pending_rect.right > nr.right) nr.right = w->pending_rect.right;
+        if (w->pending_rect.bottom > nr.bottom) nr.bottom = w->pending_rect.bottom;
+    }
+    w->pending_rect = nr;
     w->pending_put = 1;
 }
 
