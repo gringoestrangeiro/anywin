@@ -223,6 +223,8 @@ void aw_wl_begin(struct aw_wl_msg *m, struct wl_proxy *proxy, uint32_t opcode) {
         return;
     }
     m->at = d->outn;
+    m->nfds0 = d->out_nfds;
+    m->begun = 1;
     out32(d, proxy->id);
     out32(d, 0); /* size << 16 | opcode, patched in aw_wl_end() */
 }
@@ -330,12 +332,32 @@ struct wl_proxy *aw_wl_newid(struct aw_wl_msg *m, const struct wl_interface *ifa
     return p;
 }
 
+/* Takes a message that cannot be sent back out of the output buffer.  Its header and the arguments
+ * written so far would otherwise stay in the stream with a size of zero, which the compositor
+ * answers by closing the connection; its descriptors would be matched to the next message. */
+static void msg_abort(struct aw_wl_msg *m) {
+    struct wl_display *d = m->dpy;
+    if (!d || !m->begun) return;
+    d->outn = m->at;
+    while (d->out_nfds > m->nfds0) close(d->out_fds[--d->out_nfds]);
+    m->begun = 0;
+}
+
 void aw_wl_end(struct aw_wl_msg *m) {
     struct wl_display *d = m->dpy;
-    if (m->failed || !d || d->err) return;
+    if (!d || !m->begun) return;
+    if (m->failed || d->err) {
+        msg_abort(m);
+        return;
+    }
     size_t size = d->outn - m->at;
     size = (size + 7) & ~(size_t)7;
-    if (!out_room(d, size - (d->outn - m->at))) return;
+    /* the size field is 16 bits: a longer message (a huge title) cannot be sent, and must not wrap */
+    if (size > 0xffffu || !out_room(d, size - (d->outn - m->at))) {
+        m->failed = 1;
+        msg_abort(m);
+        return;
+    }
     while (d->outn < m->at + size) d->out[d->outn++] = 0;
     wr32(d->out + m->at + 4, ((uint32_t)size << 16) | (m->opcode & 0xffffu));
 }
@@ -626,7 +648,14 @@ int wl_display_flush(struct wl_display *d) {
         }
         ssize_t n = sendmsg(d->fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return 0; /* the socket is full; try later */
+            if (errno == EAGAIN || errno == EWOULDBLOCK) { /* the socket is full; try later */
+                /* what was already written must not be sent again */
+                if (done) {
+                    memmove(d->out, d->out + done, d->outn - done);
+                    d->outn -= done;
+                }
+                return 0;
+            }
             if (errno == EINTR) continue;
             display_fail(d, EPIPE);
             return -1;

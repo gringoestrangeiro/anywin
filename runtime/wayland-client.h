@@ -108,6 +108,8 @@ struct aw_wl_msg {
     struct wl_proxy *proxy;
     size_t at;      /* start of this message in the display's output buffer */
     uint32_t opcode;
+    int nfds0;      /* descriptors already queued when the message began, to drop on abort */
+    int begun;      /* the header is in the output buffer */
     int failed;
 };
 

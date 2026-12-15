@@ -43,6 +43,7 @@ run() {
 # runs itself); the test skips when either is missing, so an X11-only machine still passes.
 run wayland          --tool wayland-scanner -- "$root/tests/wayland.sh" "$build"
 run wayland_stress   --tool wayland-scanner -- "$root/tests/wayland_stress.sh" "$build"
+run xkb_static        -- "$root/tests/xkb_static.sh" "$build"
 run no_overfit       -- "$root/tests/no_overfit.sh"
 run check_hooks_core -- "$root/tests/check_hooks_core.sh" "$build"
 run check_imports    -- "$root/tests/check_imports.sh" "$build"

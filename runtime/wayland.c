@@ -993,8 +993,11 @@ static void pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint32
     /* A touchpad sends many axis events, each well below a notch: rounding every one up to a full
      * 120 makes two-finger scrolling many times too fast.  Keep a fractional remainder per axis and
      * emit a wheel event only when it adds up to a whole notch. */
-    double *acc = &W.wheel_acc[axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL];
-    *acc += -v;
+    int horizontal = axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL;
+    double *acc = &W.wheel_acc[horizontal];
+    /* Vertical: Wayland is positive downwards, Windows positive away from the user (up), so flip.
+     * Horizontal: both are positive to the right (WM_MOUSEHWHEEL; x11.c maps button 7 to +120). */
+    *acc += horizontal ? v : -v;
     int notches = (int)(*acc / 15.0);
     if (!notches) return;
     *acc -= (double)notches * 15.0;
@@ -1002,9 +1005,7 @@ static void pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint32
     memset(&e, 0, sizeof e);
     e.type = PEV_WHEEL;
     e.win = w->id;
-    e.wheel_horizontal = axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL;
-    /* Wayland: positive = content moves down/right (user scrolls up/left); Windows wants +120 per notch
-     * away from the user. */
+    e.wheel_horizontal = horizontal;
     e.wheel_delta = notches * 120;
     e.x = W.last_pointer_x;
     e.y = W.last_pointer_y;
@@ -1053,10 +1054,20 @@ static void keyboard_keymap(void *data, struct wl_keyboard *kb, uint32_t format,
         if (fd >= 0) close(fd);
         return;
     }
-    char *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    char *map = size ? mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
     close(fd);
     if (map == MAP_FAILED) return;
-    void *km = aw_xkb_keymap_new_from_string(NULL, map, 1 /* XKB_KEYMAP_FORMAT_TEXT_V1 */, 0);
+    /* The compositor's text is NUL-terminated by the protocol, but the parser trusts that with
+     * strlen(): a compositor that sends exactly `size` bytes of text on a page boundary would make
+     * it read past the mapping.  Parse a terminated copy. */
+    char *text = malloc((size_t)size + 1);
+    void *km = NULL;
+    if (text) {
+        memcpy(text, map, size);
+        text[size] = 0;
+        km = aw_xkb_keymap_new_from_string(NULL, text, 1 /* XKB_KEYMAP_FORMAT_TEXT_V1 */, 0);
+        free(text);
+    }
     if (km) {
         if (W.xkb_keymap) aw_xkb_keymap_unref(W.xkb_keymap);
         if (W.xkb_state) aw_xkb_state_unref(W.xkb_state);
@@ -1665,6 +1676,14 @@ static struct wlwin *win_new(int x, int y, int w, int h, int kind, struct wlwin 
         win->toplevel = xdg_surface_get_toplevel(win->xdg);
         if (win->toplevel)
             xdg_toplevel_add_listener(win->toplevel, &toplevel_listener, win);
+        /* the compositor groups windows and finds the desktop entry by app_id: the program's name */
+        if (win->toplevel) {
+            const char *id = program_invocation_short_name;
+            if (id && *id) {
+                win->app_id = strdup(id);
+                if (win->app_id) xdg_toplevel_set_app_id(win->toplevel, win->app_id);
+            }
+        }
         if (win->toplevel && parent && parent->toplevel && kind == PLAT_WIN_DIALOG)
             xdg_toplevel_set_parent(win->toplevel, parent->toplevel);
     }

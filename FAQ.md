@@ -117,8 +117,13 @@ mixed process (a 32-bit exe loading a 64-bit DLL) is refused at relink time, as 
 
 ## Does it work on Wayland?
 
-Today it speaks the X11 wire protocol directly, so on a Wayland desktop it goes through XWayland.
-Native Wayland support is coming soon; this FAQ will be updated when it lands.
+Yes, for ordinary programs. The runtime speaks the Wayland wire protocol directly (no libwayland, no
+libxkbcommon) and chooses the backend when the program starts: Wayland when a compositor answers, X11
+otherwise. `ANYWIN_BACKEND=x11` or `ANYWIN_BACKEND=wayland` forces one.
+
+Not on Wayland: the system tray, warping the pointer, raw mouse motion, and presenting from a GPU API.
+Programs that use OpenGL, Vulkan or Direct3D (through DXVK) present through an X drawable, so they
+keep using X11 (XWayland) on a Wayland desktop, and fail cleanly if no X display exists.
 
 ## Does it need Wine installed?
 
