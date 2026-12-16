@@ -79,6 +79,14 @@ output is a static ELF. Input reaches programs as window messages, raw input (`W
 DirectInput 8; relative mouse motion is the device's own (XInput 2 raw motion), so mouse look works
 when a game recenters the pointer every frame.
 
+Gamepad input is independent of the display. `runtime/xinput.c` maps up to four Linux evdev devices
+to XInput slots. It reads nonblocking events on demand, publishes state on `SYN_REPORT` and takes a
+new snapshot after `SYN_DROPPED`. Missing slots share a directory scan once per second. Writable
+devices with `FF_RUMBLE` receive the two XInput motor speeds. No extra host library is required.
+Run `tests/xinput.sh` for synthetic event and static ABI checks. With python-evdev, access to
+`/dev/uinput` and no other pads connected, `ANYWIN_TEST_UINPUT=1 tests/xinput.sh` also exercises
+hot-plugging and force feedback through a virtual kernel device.
+
 Display modes are virtual: `EnumDisplaySettings` lists the standard modes that fit the X screen, and
 `ChangeDisplaySettings` to a smaller one changes what the program sees (screen metrics, monitor, work
 area, `WM_DISPLAYCHANGE`) without touching the real display. A full-screen window in such a mode covers

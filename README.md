@@ -36,7 +36,11 @@ the memory, ran as one process instead of nine, and took 17 MB on disk instead o
 Setup steps for each program, what works, and what is known to be broken:
 **[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)**.
 
-Not supported yet: anti-cheat, game controllers, XAudio2, IME.
+Games using **XInput** can use up to four Linux gamepads. Connect a controller before or during
+play. Your user needs read access to its `/dev/input/event*` device and write access for rumble.
+Games that use only DirectInput for controllers still need keyboard and mouse.
+
+Not supported yet: anti-cheat, DirectInput gamepads, XAudio2, IME.
 
 ## Quick start
 

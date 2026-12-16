@@ -121,6 +121,7 @@ run advapi32_crypt --tool x86_64-w64-mingw32-gcc -- "$root/tests/advapi32_crypt.
 run bcrypt         --tool x86_64-w64-mingw32-gcc -- "$root/tests/bcrypt.sh" "$build"
 run win32_misc_more --tool x86_64-w64-mingw32-gcc -- "$root/tests/win32_misc_more.sh" "$build"
 run win32_gaps2    --tool x86_64-w64-mingw32-gcc -- "$root/tests/win32_gaps2.sh" "$build"
+run xinput         --tool x86_64-w64-mingw32-gcc -- "$root/tests/xinput.sh" "$build"
 run core_iocp      --tool x86_64-w64-mingw32-gcc -- "$root/tests/core_iocp.sh" "$build"
 run core_cs        --tool x86_64-w64-mingw32-gcc -- "$root/tests/core_cs.sh" "$build"
 run win32_dll_gaps --tool x86_64-w64-mingw32-gcc -- "$root/tests/win32_dll_gaps.sh" "$build"

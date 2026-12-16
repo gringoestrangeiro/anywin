@@ -181,15 +181,16 @@ static void test_xinput(void)
         return;
     XINPUT_STATE st;
     memset(&st, 0, sizeof st);
-    check(XInputGetState(0, &st) == ERROR_DEVICE_NOT_CONNECTED, "XInputGetState by name");
+    DWORD status = XInputGetState(0, &st);
+    check(status == ERROR_SUCCESS || status == ERROR_DEVICE_NOT_CONNECTED, "XInputGetState by name");
     typedef DWORD(WINAPI * getstate_t)(DWORD, XINPUT_STATE *);
     typedef DWORD(WINAPI * setstate_t)(DWORD, XINPUT_VIBRATION *);
     getstate_t f2 = (getstate_t)GetProcAddress(h, (LPCSTR)2);
     setstate_t f3 = (setstate_t)GetProcAddress(h, (LPCSTR)3);
     XINPUT_VIBRATION vib;
     memset(&vib, 0, sizeof vib);
-    check(f2 && f2(0, &st) == ERROR_DEVICE_NOT_CONNECTED, "XInputGetState by ordinal 2");
-    check(f3 && f3(0, &vib) == ERROR_DEVICE_NOT_CONNECTED, "XInputSetState by ordinal 3");
+    check(f2 && f2(0, &st) == status, "XInputGetState by ordinal 2");
+    check(f3 && f3(0, &vib) == status, "XInputSetState by ordinal 3");
     FreeLibrary(h);
 }
 
