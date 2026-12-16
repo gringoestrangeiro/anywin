@@ -1,6 +1,6 @@
 /* anywin runtime - kernel32 locale enumerations: EnumSystemLocalesA, EnumSystemCodePagesA/W,
- * EnumDateFormatsA/W/ExA/ExW/ExEx, EnumTimeFormatsA/W/Ex, EnumCalendarInfoA/W/ExW/ExEx and
- * GetCalendarInfoW/Ex.
+ * EnumDateFormatsA/W/ExA/ExW/ExEx, EnumTimeFormatsA/W/Ex, EnumCalendarInfoA/W/ExA/ExW/ExEx and
+ * GetCalendarInfoA/W/Ex.
  *
  * The runtime has one installed locale, en-US (k32_locale.c), with the Gregorian calendar; the
  * enumerations report its formats and names. Every callback is a stdcall procedure that returns
@@ -286,12 +286,17 @@ API(kernel32, BOOL, EnumCalendarInfoExW, (ENUMSTREXW proc, DWORD lcid, DWORD cal
     return enum_calendar_k((const void *)proc, 1, 1, lcid, calendar, type);
 }
 
-/* GetCalendarInfo: one value; CAL_RETURN_NUMBER gives the numeric ones in *value (the result is then the
- * size of a DWORD in characters, 2) */
-#define CAL_RETURN_NUMBER 0x20000000u
-static int cal_info(DWORD lcid, DWORD calendar, DWORD type, WCHAR *buf, int cch, DWORD *value)
+API(kernel32, BOOL, EnumCalendarInfoExA, (ENUMSTREXA proc, DWORD lcid, DWORD calendar, DWORD type))
 {
-    if (!lcid_ok(lcid) || cch < 0)
+    return enum_calendar_k((const void *)proc, 0, 1, lcid, calendar, type);
+}
+
+/* GetCalendarInfo: one value; CAL_RETURN_NUMBER gives the numeric ones in *value (the result is then the
+ * size of a DWORD in characters, 2 wide or 4 narrow) */
+#define CAL_RETURN_NUMBER 0x20000000u
+static int cal_info(DWORD lcid, DWORD calendar, DWORD type, void *buf, int cch, DWORD *value, int wide)
+{
+    if (!lcid_ok(lcid) || cch < 0 || ((type & CAL_RETURN_NUMBER) ? (!value || buf || cch) : value != NULL))
         return bad(ERR_INVALID_PARAMETER);
     if (calendar != CAL_GREGORIAN)
         return bad(ERR_INVALID_PARAMETER);
@@ -301,29 +306,37 @@ static int cal_info(DWORD lcid, DWORD calendar, DWORD type, WCHAR *buf, int cch,
     if (!v)
         return bad(ERR_INVALID_FLAGS);
     if (type & CAL_RETURN_NUMBER) {
-        if (!value || t == 0x02 || (v[0] < '0' || v[0] > '9'))
+        if (t != 0x01 && t != 0x30)
             return bad(ERR_INVALID_FLAGS);
         *value = (DWORD)strtoul(v, NULL, 10);
-        return 2;
+        return wide ? 2 : 4;
     }
     int n = (int)strlen(v) + 1;
     if (!cch)
         return n;
     if (!buf || cch < n)
         return bad(122);
-    for (int i = 0; i < n; i++)
-        buf[i] = (WCHAR)(unsigned char)v[i];
+    if (wide) {
+        for (int i = 0; i < n; i++)
+            ((WCHAR *)buf)[i] = (unsigned char)v[i];
+    } else
+        memcpy(buf, v, n); /* all supported Gregorian values are ASCII */
     return n;
+}
+
+API(kernel32, int, GetCalendarInfoA, (DWORD lcid, DWORD calendar, DWORD type, char *buf, int cch, DWORD *value))
+{
+    return cal_info(lcid, calendar, type, buf, cch, value, 0);
 }
 
 API(kernel32, int, GetCalendarInfoW, (DWORD lcid, DWORD calendar, DWORD type, WCHAR *buf, int cch, DWORD *value))
 {
-    return cal_info(lcid, calendar, type, buf, cch, value);
+    return cal_info(lcid, calendar, type, buf, cch, value, 1);
 }
 
 API(kernel32, int, GetCalendarInfoEx,
     (const WCHAR *locale, DWORD calendar, const WCHAR *reserved, DWORD type, WCHAR *buf, int cch, DWORD *value))
 {
     (void)reserved;
-    return cal_info(name_lcid(locale), calendar, type, buf, cch, value);
+    return cal_info(name_lcid(locale), calendar, type, buf, cch, value, 1);
 }

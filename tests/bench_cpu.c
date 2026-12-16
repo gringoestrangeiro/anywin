@@ -64,6 +64,16 @@ int main(void) {
     sink = d[5]; free(s); free(d); t1 = ms();
     printf("memcpy_ms %llu\n", t1 - t0);
     printf("total_ms %llu\n", ms() - tot0);
+    /* Keep lookup time separate so the historical CPU/CRT total stays comparable. */
+    HMODULE kernel = GetModuleHandleA("kernel32.dll");
+    LARGE_INTEGER start, end, frequency;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+    for (int i = 0; i < 100000; i++)
+        if (!GetProcAddress(kernel, i & 1 ? "WriteFile" : "GetTimeZoneInformation"))
+            return 1;
+    QueryPerformanceCounter(&end);
+    printf("getprocaddress_ms %.3f\n", 1000.0 * (end.QuadPart - start.QuadPart) / frequency.QuadPart);
     (void)sink;
     return 0;
 }

@@ -3,7 +3,7 @@
 # machinery must be invisible): for each exe,
 #   1. `--list` import statuses (ok/MISS) are identical with and without --no-dlls,
 #   2. relinking works in both modes (and with the reference tool, when given),
-#   3. running the relinked programs (private Xvfb, private HOME, no network, 3 s timeout, stdin
+#   3. running the relinked programs (private Xvfb, private HOME, no network, 3 s timeout, retry asymmetric timeouts at 12 s, stdin
 #      closed, output files capped at 2 MiB) gives the same exit status and the same normalized stdout/stderr in every mode.
 # Optional: ANYWIN_REF_BUILD=<dir with anywin + libanywin.o of an older tree> adds that tool/runtime
 # as a third, reference mode (differential test against the pre-DLL implementation).
@@ -33,7 +33,9 @@ fi
 [ ${#exes[@]} -gt 0 ] || { echo "dll_regress: SKIP (no .exe corpus)"; exit 77; }
 
 norm() { # normalize run output: digits/hex/paths/timing are not behavior
-    sed -E 's/0x[0-9a-fA-F]+/0xN/g; s/=[0-9a-fA-F]+\b/=N/g; s/[0-9]+/N/g; s#/tmp/[^ :"]*#TMP#g; s#[/\\\\](new|nodll|ref)([/\\\\]|$)#/MODE\2#g' | sort
+    # Windows temporary directories may have a random four-hex-digit basename.
+    # Keep the DLL name so a different module still fails the comparison.
+    sed -E 's#(\\[Tt][Mm][Pp]\\)[0-9a-fA-F]{4}\.tmp\\#\1TMP.tmp\\#g; s/0x[0-9a-fA-F]+/0xN/g; s/=[0-9a-fA-F]+\b/=N/g; s/[0-9]+/N/g; s#/tmp/[^ :"]*#TMP#g; s#[/\\\\](new|nodll|ref)([/\\\\]|$)#/MODE\2#g' | sort
 }
 if unshare -rn true 2>/dev/null; then NONET="unshare -rn"; else NONET=""; fi
 runit() { # elf outprefix
@@ -42,7 +44,7 @@ runit() { # elf outprefix
     # output file at 2 MiB (the writer gets SIGXFSZ, the same way in every mode)
     # each run has its own working directory (its mode dir): checks of different exes go on in
     # parallel, and programs create files with fixed relative names
-    (cd "$(dirname "$1")" && ulimit -f 2048 && HOME=$home ANYWIN_STRICT=0 timeout -k 1 3 setsid $NONET "$1" </dev/null >"$2.out" 2>"$2.err"; echo $? >"$2.rc") 2>/dev/null
+    (cd "$(dirname "$1")" && ulimit -f 2048 && HOME=$home ANYWIN_STRICT=0 timeout -k 1 "${3:-3}" setsid $NONET "$1" </dev/null >"$2.out" 2>"$2.err"; echo $? >"$2.rc") 2>/dev/null
     norm <"$2.out" >"$2.nout"; norm <"$2.err" >"$2.nerr"
 }
 
@@ -52,14 +54,15 @@ check_one() {
     name=$(basename "$exe" .exe)
     d=$work/$name; mkdir -p "$d/new" "$d/nodll" "$d/ref"   # same file name in every mode dir: programs print their own path
     bad=""
+    # Let the relinker choose the matching x86 or x86-64 runtime for each input.
     # 1. --list statuses
-    "$bin" --list -r "$rt" "$exe" 2>&1 | grep -E '^(ok|MISS) ' | sort >"$d/list.new"
-    "$bin" --no-dlls --list -r "$rt" "$exe" 2>&1 | grep -E '^(ok|MISS) ' | sort >"$d/list.nodll"
+    "$bin" --list "$exe" 2>&1 | grep -E '^(ok|MISS) ' | sort >"$d/list.new"
+    "$bin" --no-dlls --list "$exe" 2>&1 | grep -E '^(ok|MISS) ' | sort >"$d/list.nodll"
     cmp -s "$d/list.new" "$d/list.nodll" || bad="$bad list-differs-with---no-dlls"
     modes="new nodll"
     # 2. relink
-    "$bin" "$exe" -o "$d/new/$name" -r "$rt" >"$d/new.relink" 2>&1; new_rc=$?
-    "$bin" --no-dlls "$exe" -o "$d/nodll/$name" -r "$rt" >"$d/nodll.relink" 2>&1; nodll_rc=$?
+    "$bin" "$exe" -o "$d/new/$name" >"$d/new.relink" 2>&1; new_rc=$?
+    "$bin" --no-dlls "$exe" -o "$d/nodll/$name" >"$d/nodll.relink" 2>&1; nodll_rc=$?
     if [ $new_rc -ne 0 ] && [ $nodll_rc -ne 0 ]; then
         # does not relink even without DLL support: an existing limitation, not a DLL regression
         printf 'SKIP %-26s does not relink even with --no-dlls (see %s)\n' "$name" "$d/nodll.relink" >"$d/verdict"
@@ -68,8 +71,8 @@ check_one() {
     [ $new_rc -eq 0 ] || bad="$bad relink-new-failed"
     [ $nodll_rc -eq 0 ] || bad="$bad relink-nodll-failed"
     if [ -n "$ref" ]; then
-        "$ref/anywin" "$exe" -o "$d/ref/$name" -r "$ref/libanywin.o" >"$d/ref.relink" 2>&1 || bad="$bad relink-ref-failed"
-        "$ref/anywin" --list -r "$ref/libanywin.o" "$exe" 2>&1 | grep -E '^(ok|MISS) ' | sort >"$d/list.ref"
+        "$ref/anywin" "$exe" -o "$d/ref/$name" >"$d/ref.relink" 2>&1 || bad="$bad relink-ref-failed"
+        "$ref/anywin" --list "$exe" 2>&1 | grep -E '^(ok|MISS) ' | sort >"$d/list.ref"
         cmp -s "$d/list.new" "$d/list.ref" || bad="$bad list-differs-from-ref"
         modes="$modes ref"
     fi
@@ -79,6 +82,15 @@ check_one() {
     # names (files under Z:\tmp = /tmp, named pipes, named objects), so two copies would collide.
     if [ -z "$bad" ]; then
         for m in $modes; do runit "$d/$m/$name" "$d/$m.run"; done
+        # A short deadline can split two otherwise identical runs under CPU contention.
+        # Retry every mode together only if some, but not all, hit the deadline.
+        local timed=0 finished=0
+        for m in $modes; do
+            if [ "$(cat "$d/$m.run.rc")" = 124 ]; then timed=1; else finished=1; fi
+        done
+        if [ "$timed" = 1 ] && [ "$finished" = 1 ]; then
+            for m in $modes; do runit "$d/$m/$name" "$d/$m.run" 12; done
+        fi
         for m in nodll ref; do
             [ -f "$d/$m.run.rc" ] || continue
             [ "$(cat "$d/new.run.rc")" = "$(cat "$d/$m.run.rc")" ] || bad="$bad exit-status-differs-from-$m($(cat "$d/new.run.rc") vs $(cat "$d/$m.run.rc"))"

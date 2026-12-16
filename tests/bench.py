@@ -13,7 +13,7 @@ BID = "awbench%d" % os.getpid()
 ENV = dict(os.environ, DISPLAY=DISP, HOME=HOME, WINEPREFIX=PFX, WINEDEBUG="-all", BENCH_ID=BID,
            WINEDLLOVERRIDES="mscoree,mshtml=d", XDG_CONFIG_HOME=HOME + "/.config")
 TODO_EXE = os.path.join(ROOT, "todo.exe")
-CPU_EXE = os.path.join(ROOT, "build/bench_cpu.exe")
+CPU_EXE = os.path.join(TMP, "bench_cpu.exe")
 AW = os.path.join(ROOT, "build/anywin")
 TICK = os.sysconf("SC_CLK_TCK")
 
@@ -86,13 +86,16 @@ xv = sp.Popen(["Xvfb", DISP, "-screen", "0", "1280x1024x24"], stdout=sp.DEVNULL,
 time.sleep(1.5)
 report = {}
 try:
+    # Build once so Wine and anywin run the same current CPU and export lookup probes.
+    sp.run(["x86_64-w64-mingw32-gcc", "-O2", os.path.join(ROOT, "tests/bench_cpu.c"),
+            "-o", CPU_EXE], check=True)
     # relink
     t = []
     for _ in range(RUNS):
         t0 = time.time(); sp.run([AW, TODO_EXE, "-o", os.path.join(TMP, "todo")], capture_output=True); t.append((time.time() - t0) * 1000)
     report["relink_ms"] = st.median(t)
     report["anywin_todo_bytes"] = os.path.getsize(os.path.join(TMP, "todo"))
-    sp.run([AW, CPU_EXE, "-o", os.path.join(TMP, "cpu")], capture_output=True)
+    sp.run([AW, CPU_EXE, "-o", os.path.join(TMP, "cpu")], capture_output=True, check=True)
     # wine prefix init
     t0 = time.time(); sp.run(["wineboot", "-i"], env=ENV, capture_output=True, timeout=300); sp.run(["wineserver", "-w"], env=ENV, timeout=120)
     report["wine_prefix_init_s"] = time.time() - t0
