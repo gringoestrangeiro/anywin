@@ -46,7 +46,8 @@ relying on them. Corrections with a commit and date are welcome as a PR to this 
   commands). Everything else is relinked into i386 ELFs: the MSVC C++ standard library, MSVC C++
   exception handling, and Vulkan and Direct3D 11 / 9 through DXVK (x32 DLLs) work on 32-bit as on 64-bit.
 - Anti-cheat and protected multiplayer. Kernel-level checks expect a real Windows kernel.
-- Game controllers and haptics. DirectInput sees only the system keyboard and mouse.
+- DirectInput sees only the system keyboard and mouse. XInput supports standard evdev gamepads and
+  two-motor rumble. Battery level, headset audio and keystroke auto-repeat are unavailable.
 - XAudio2.
 - IME.
 - Overlapped I/O.

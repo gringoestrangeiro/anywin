@@ -30,7 +30,7 @@ unimplemented function.
 Stay on Wine or Proton when:
 
 - the program's imports are not covered yet;
-- it needs something that is not there yet: game controllers, XAudio2, IME, anti-cheat, Direct3D 9
+- it needs something that is not there yet: DirectInput gamepads, XAudio2, IME, anti-cheat, Direct3D 9
   or 10 without DXVK, installers or a full Windows desktop;
 - you want a drop-in launcher with no per-program step: anywin is one relink per program, and you
   relink again when the program or its DLLs change.
