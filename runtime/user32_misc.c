@@ -388,31 +388,11 @@ static void primary_rect(RECT *r)
     r->bottom = __aw_user32_GetSystemMetrics(1);
 }
 
-API(user32, HANDLE, MonitorFromWindow, (HWND h, DWORD flags))
-{
-    (void)h;
-    (void)flags; /* there is always a monitor: the primary one */
-    return AW_HMONITOR_PRIMARY;
-}
-
-API(user32, HANDLE, MonitorFromPoint, (POINT pt, DWORD flags))
-{
-    (void)pt;
-    (void)flags;
-    return AW_HMONITOR_PRIMARY;
-}
-
-API(user32, HANDLE, MonitorFromRect, (const RECT *rc, DWORD flags))
-{
-    (void)rc;
-    (void)flags;
-    return AW_HMONITOR_PRIMARY;
-}
-
 /* MONITORINFO / MONITORINFOEX: the work area is the whole screen (no panels are reserved) */
 static BOOL monitor_info(HANDLE mon, DWORD cb, void *info, int wide)
 {
-    if (mon != AW_HMONITOR_PRIMARY || !info || cb < sizeof(MONITORINFO)) {
+    DWORD extended = wide ? sizeof(MONITORINFOEXW) : sizeof(MONITORINFOEXA);
+    if (mon != AW_HMONITOR_PRIMARY || !info || (cb != sizeof(MONITORINFO) && cb != extended)) {
         aw_set_last_error(AW_ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -420,7 +400,7 @@ static BOOL monitor_info(HANDLE mon, DWORD cb, void *info, int wide)
     primary_rect(&mi->rcMonitor);
     mi->rcWork = mi->rcMonitor;
     mi->dwFlags = AW_MONITORINFOF_PRIMARY;
-    if (cb >= sizeof(MONITORINFOEXA)) {
+    if (cb == extended) {
         if (wide) {
             WCHAR *dev = ((MONITORINFOEXW *)info)->szDevice;
             memcpy(dev, u"\\\\.\\DISPLAY1", sizeof u"\\\\.\\DISPLAY1");
@@ -530,6 +510,66 @@ API(user32, BOOL, IntersectRect, (RECT *dst, const RECT *a, const RECT *b))
     }
     *dst = r;
     return TRUE;
+}
+
+/* Return the bounding box of A minus B. Only a cut spanning an entire
+ * side can shrink the bounds. Delay the write so dst may alias either input. */
+API(user32, BOOL, SubtractRect, (RECT *dst, const RECT *a, const RECT *b))
+{
+    RECT cut;
+    if (!dst || !a || !b)
+        return FALSE;
+    RECT r = *a;
+    if (__aw_user32_IntersectRect(&cut, a, b)) {
+        if (cut.left == a->left && cut.right == a->right) {
+            if (cut.top == a->top)
+                r.top = cut.bottom;
+            else if (cut.bottom == a->bottom)
+                r.bottom = cut.top;
+        } else if (cut.top == a->top && cut.bottom == a->bottom) {
+            if (cut.left == a->left)
+                r.left = cut.right;
+            else if (cut.right == a->right)
+                r.right = cut.left;
+        }
+    }
+    if (IsRectEmptyOf(&r)) {
+        SetRectEmptyOf(dst);
+        return FALSE;
+    }
+    *dst = r;
+    return TRUE;
+}
+
+/* With one display, DEFAULTTOPRIMARY and DEFAULTTONEAREST both select it.
+ * DEFAULTTONULL requires an actual intersection, including for off-screen windows. */
+static HANDLE monitor_from_rect(const RECT *rc, DWORD flags)
+{
+    if (flags & 3u)
+        return AW_HMONITOR_PRIMARY;
+    RECT screen, overlap;
+    primary_rect(&screen);
+    return __aw_user32_IntersectRect(&overlap, rc, &screen) ? AW_HMONITOR_PRIMARY : NULL;
+}
+
+API(user32, HANDLE, MonitorFromWindow, (HWND h, DWORD flags))
+{
+    RECT r;
+    return monitor_from_rect(__aw_user32_GetWindowRect(h, &r) ? &r : NULL, flags);
+}
+
+API(user32, HANDLE, MonitorFromPoint, (POINT pt, DWORD flags))
+{
+    if (flags & 3u)
+        return AW_HMONITOR_PRIMARY;
+    RECT screen;
+    primary_rect(&screen);
+    return __aw_user32_PtInRect(&screen, pt) ? AW_HMONITOR_PRIMARY : NULL;
+}
+
+API(user32, HANDLE, MonitorFromRect, (const RECT *rc, DWORD flags))
+{
+    return monitor_from_rect(rc, flags);
 }
 
 API(user32, BOOL, UnionRect, (RECT *dst, const RECT *a, const RECT *b))

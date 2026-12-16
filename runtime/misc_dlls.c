@@ -905,6 +905,39 @@ API(oleaut32, HRESULT, SafeArrayDestroy, (void *psa))
 
 API(oleaut32, UINT, SafeArrayGetDim, (const SAFEARRAY_L *sa)) { return sa ? sa->cDims : 0; }
 
+API(oleaut32, UINT, SafeArrayGetElemsize, (const SAFEARRAY_L *sa)) { return sa ? sa->cbElements : 0; }
+
+API(oleaut32, HRESULT, SafeArrayGetVartype, (const SAFEARRAY_L *sa, WORD *vt))
+{
+    if (!sa || !vt)
+        return E_INVALIDARG;
+    if (sa->fFeatures & FADF_RECORD)
+        *vt = VT_RECORD;
+    else if (sa->fFeatures & FADF_HAVEIID)
+        *vt = sa->fFeatures & FADF_DISPATCH ? VT_DISPATCH : VT_UNKNOWN;
+    else if (sa->fFeatures & FADF_HAVEVARTYPE)
+        *vt = (WORD)((const uint32_t *)sa)[-1];
+    else
+        return E_INVALIDARG;
+    return S_OK;
+}
+
+API(oleaut32, HRESULT, SafeArrayGetIID, (const SAFEARRAY_L *sa, GUID_L *iid))
+{
+    if (!sa || !iid || !(sa->fFeatures & FADF_HAVEIID))
+        return E_INVALIDARG;
+    memcpy(iid, (const uint8_t *)sa - SA_HIDDEN, sizeof(*iid));
+    return S_OK;
+}
+
+API(oleaut32, HRESULT, SafeArraySetIID, (SAFEARRAY_L *sa, const GUID_L *iid))
+{
+    if (!sa || !iid || !(sa->fFeatures & FADF_HAVEIID))
+        return E_INVALIDARG;
+    memcpy((uint8_t *)sa - SA_HIDDEN, iid, sizeof(*iid));
+    return S_OK;
+}
+
 static HRESULT sa_bound(const SAFEARRAY_L *sa, UINT dim, int32_t *out, int upper)
 {
     if (!sa_ok(sa) || !out)
@@ -926,20 +959,18 @@ API(oleaut32, HRESULT, SafeArrayGetUBound, (const SAFEARRAY_L *sa, UINT dim, int
     return sa_bound(sa, dim, out, 1);
 }
 
-API(oleaut32, HRESULT, SafeArrayAccessData, (SAFEARRAY_L *sa, void **data))
+API(oleaut32, HRESULT, SafeArrayLock, (SAFEARRAY_L *sa))
 {
-    if (!sa_ok(sa) || !data)
+    if (!sa_ok(sa))
         return E_INVALIDARG;
     if (__atomic_add_fetch(&sa->cLocks, 1, __ATOMIC_ACQ_REL) > 0xFFFF) {
         __atomic_sub_fetch(&sa->cLocks, 1, __ATOMIC_ACQ_REL);
-        *data = NULL;
         return E_UNEXPECTED;
     }
-    *data = sa->pvData;
     return S_OK;
 }
 
-API(oleaut32, HRESULT, SafeArrayUnaccessData, (SAFEARRAY_L *sa))
+API(oleaut32, HRESULT, SafeArrayUnlock, (SAFEARRAY_L *sa))
 {
     if (!sa_ok(sa))
         return E_INVALIDARG;
@@ -949,6 +980,20 @@ API(oleaut32, HRESULT, SafeArrayUnaccessData, (SAFEARRAY_L *sa))
             return E_UNEXPECTED;
     } while (!__atomic_compare_exchange_n(&sa->cLocks, &n, n - 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
     return S_OK;
+}
+
+API(oleaut32, HRESULT, SafeArrayAccessData, (SAFEARRAY_L *sa, void **data))
+{
+    if (!sa_ok(sa) || !data)
+        return E_INVALIDARG;
+    HRESULT hr = __aw_oleaut32_SafeArrayLock(sa);
+    *data = hr == S_OK ? sa->pvData : NULL;
+    return hr;
+}
+
+API(oleaut32, HRESULT, SafeArrayUnaccessData, (SAFEARRAY_L *sa))
+{
+    return __aw_oleaut32_SafeArrayUnlock(sa);
 }
 
 /* the element an index vector names (idx[0] is the first dimension), NULL when out of bounds */
@@ -1010,7 +1055,39 @@ API(oleaut32, HRESULT, SafeArrayPtrOfIndex, (SAFEARRAY_L *sa, int32_t *idx, void
     return S_OK;
 }
 
-/* a deep copy, for VariantCopy: same shape and features, owned elements duplicated */
+/* Both GetElement and SafeArrayCopy write into uninitialized output storage. */
+static HRESULT sa_read(const SAFEARRAY_L *sa, const void *src, void *out)
+{
+    if (sa->fFeatures & FADF_BSTR)
+        return bstr_copy(*(WCHAR *const *)src, out);
+    if (sa->fFeatures & (FADF_UNKNOWN | FADF_DISPATCH)) {
+        void *object = *(void *const *)src;
+        com_addref(object);
+        *(void **)out = object;
+    } else if (sa->fFeatures & FADF_VARIANT) {
+        __aw_oleaut32_VariantInit(out);
+        return __aw_oleaut32_VariantCopy(out, src);
+    } else if (sa->fFeatures & FADF_RECORD)
+        return E_NOTIMPL;
+    else
+        memcpy(out, src, sa->cbElements);
+    return S_OK;
+}
+
+API(oleaut32, HRESULT, SafeArrayGetElement, (SAFEARRAY_L *sa, int32_t *idx, void *out))
+{
+    if (!idx || !out)
+        return E_INVALIDARG;
+    HRESULT hr = __aw_oleaut32_SafeArrayLock(sa);
+    if (hr != S_OK)
+        return hr;
+    void *p = sa_element(sa, idx);
+    hr = p ? sa_read(sa, p, out) : DISP_E_BADINDEX;
+    __aw_oleaut32_SafeArrayUnlock(sa);
+    return hr;
+}
+
+/* Duplicate owned elements and copy only metadata present in the source descriptor. */
 static HRESULT sa_copy(SAFEARRAY_L *src, SAFEARRAY_L **out)
 {
     *out = NULL;
@@ -1025,7 +1102,10 @@ static HRESULT sa_copy(SAFEARRAY_L *src, SAFEARRAY_L **out)
     SAFEARRAY_L *sa = sa_new_descriptor(src->cDims);
     if (!sa)
         return E_OUTOFMEMORY;
-    memcpy((uint8_t *)sa - SA_HIDDEN, (uint8_t *)src - SA_HIDDEN, SA_HIDDEN);
+    if (src->fFeatures & FADF_HAVEIID)
+        memcpy((uint8_t *)sa - SA_HIDDEN, (uint8_t *)src - SA_HIDDEN, SA_HIDDEN);
+    else if (src->fFeatures & FADF_HAVEVARTYPE)
+        ((uint32_t *)sa)[-1] = ((uint32_t *)src)[-1];
     sa->fFeatures = (uint16_t)(src->fFeatures & ~(FADF_AUTO | FADF_STATIC | FADF_EMBEDDED));
     sa->cbElements = src->cbElements;
     memcpy(sa->bound, src->bound, src->cDims * sizeof(SAFEBOUND_L));
@@ -1038,16 +1118,7 @@ static HRESULT sa_copy(SAFEARRAY_L *src, SAFEARRAY_L **out)
     uint8_t *d = sa->pvData;
     HRESULT hr = S_OK;
     for (size_t i = 0; i < n && hr == S_OK && s; i++, s += sa->cbElements, d += sa->cbElements) {
-        if (sa->fFeatures & FADF_BSTR) {
-            hr = bstr_copy(*(WCHAR *const *)s, (WCHAR **)d);
-        } else if (sa->fFeatures & (FADF_UNKNOWN | FADF_DISPATCH)) {
-            com_addref(*(void *const *)s);
-            *(void **)d = *(void *const *)s;
-        } else if (sa->fFeatures & FADF_VARIANT) {
-            hr = __aw_oleaut32_VariantCopy(d, s);
-        } else {
-            memcpy(d, s, sa->cbElements);
-        }
+        hr = sa_read(sa, s, d);
     }
     if (hr != S_OK) {
         __aw_oleaut32_SafeArrayDestroy(sa);
@@ -1055,6 +1126,18 @@ static HRESULT sa_copy(SAFEARRAY_L *src, SAFEARRAY_L **out)
     }
     *out = sa;
     return S_OK;
+}
+
+API(oleaut32, HRESULT, SafeArrayCopy, (SAFEARRAY_L *src, SAFEARRAY_L **out))
+{
+    if (!out)
+        return E_INVALIDARG;
+    *out = NULL;
+    if (!src)
+        return S_OK;
+    if (!src->cbElements)
+        return E_INVALIDARG;
+    return sa_copy(src, out);
 }
 
 /* ---- VariantCopy: the value is copied, a BSTR or an array duplicated, a reference AddRef'd -----

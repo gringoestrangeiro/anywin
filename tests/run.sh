@@ -98,6 +98,11 @@ run ucrt_math     --tool x86_64-w64-mingw32-gcc -- "$root/tests/ucrt_math.sh" "$
 run ucrt_io       --tool x86_64-w64-mingw32-gcc -- "$root/tests/ucrt_io.sh" "$build"
 
 run k32_more       --tool x86_64-w64-mingw32-gcc -- "$root/tests/k32_more.sh" "$build"
+run k32_export_lookup -- "$root/tests/k32_export_lookup.sh" "$build"
+run k32_calendar -- "$root/tests/k32_calendar.sh" "$build"
+run shlwapi_paths -- "$root/tests/shlwapi_paths.sh" "$build"
+run user32_rect -- "$root/tests/user32_rect.sh" "$build"
+run oleaut32_safearray -- "$root/tests/oleaut32_safearray.sh" "$build"
 run k32_files_time  --tool x86_64-w64-mingw32-gcc -- "$root/tests/k32_files_time.sh" "$build"
 run k32_threadpool --tool x86_64-w64-mingw32-gcc -- "$root/tests/k32_threadpool.sh" "$build"
 run k32_thread_priority --tool x86_64-w64-mingw32-gcc -- "$root/tests/k32_thread_priority.sh" "$build"

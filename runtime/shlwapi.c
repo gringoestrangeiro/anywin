@@ -464,3 +464,102 @@ API(shlwapi, BOOL, PathCompactPathA, (HDC hdc, char *path, UINT dx))
         aw_w2u_term(w, -1, path, MAX_PATH);
     return ok;
 }
+
+/* Unlike PathFindFileName, extension scanning resets on a space or a
+ * backslash only. Return a pointer into the original buffer, even when
+ * there is no extension (in that case it points at the terminator). */
+#define FIND_EXTENSION(T)                             \
+    if (!path)                                        \
+        return NULL;                                  \
+    const T *dot = NULL;                              \
+    for (; *path; path++) {                           \
+        if (*path == '.')                            \
+            dot = path;                               \
+        else if (*path == '\\' || *path == ' ')       \
+            dot = NULL;                               \
+    }                                                 \
+    return (T *)(dot ? dot : path)
+
+API(shlwapi, char *, PathFindExtensionA, (const char *path)) { FIND_EXTENSION(char); }
+API(shlwapi, WCHAR *, PathFindExtensionW, (const WCHAR *path)) { FIND_EXTENSION(WCHAR); }
+
+API(shlwapi, void, PathRemoveExtensionA, (char *path))
+{
+    char *dot = __aw_shlwapi_PathFindExtensionA(path);
+    if (dot && *dot)
+        *dot = 0;
+}
+
+API(shlwapi, void, PathRemoveExtensionW, (WCHAR *path))
+{
+    WCHAR *dot = __aw_shlwapi_PathFindExtensionW(path);
+    if (dot && *dot)
+        *dot = 0;
+}
+
+/* The caller supplies the dot. Check length before changing the old
+ * extension, and allow ext to refer to part of the same buffer. */
+static BOOL set_extension_a(char *path, const char *ext, BOOL replace)
+{
+    char *dot = __aw_shlwapi_PathFindExtensionA(path);
+    if (!dot || !ext || (!replace && *dot))
+        return FALSE;
+    size_t n = strlen(ext);
+    if ((size_t)(dot - path) + n >= MAX_PATH)
+        return FALSE;
+    memmove(dot, ext, n + 1);
+    return TRUE;
+}
+
+static BOOL set_extension_w(WCHAR *path, const WCHAR *ext, BOOL replace)
+{
+    WCHAR *dot = __aw_shlwapi_PathFindExtensionW(path);
+    if (!dot || !ext || (!replace && *dot))
+        return FALSE;
+    size_t n = aw_wcslen(ext);
+    if ((size_t)(dot - path) + n >= MAX_PATH)
+        return FALSE;
+    memmove(dot, ext, (n + 1) * sizeof(WCHAR));
+    return TRUE;
+}
+
+API(shlwapi, BOOL, PathAddExtensionA, (char *path, const char *ext)) { return set_extension_a(path, ext, FALSE); }
+API(shlwapi, BOOL, PathAddExtensionW, (WCHAR *path, const WCHAR *ext)) { return set_extension_w(path, ext, FALSE); }
+API(shlwapi, BOOL, PathRenameExtensionA, (char *path, const char *ext)) { return set_extension_a(path, ext, TRUE); }
+API(shlwapi, BOOL, PathRenameExtensionW, (WCHAR *path, const WCHAR *ext)) { return set_extension_w(path, ext, TRUE); }
+
+API(shlwapi, void, PathStripPathA, (char *path))
+{
+    char *name = __aw_shlwapi_PathFindFileNameA(path);
+    if (name != path)
+        memmove(path, name, strlen(name) + 1);
+}
+
+API(shlwapi, void, PathStripPathW, (WCHAR *path))
+{
+    WCHAR *name = __aw_shlwapi_PathFindFileNameW(path);
+    if (name != path)
+        memmove(path, name, (aw_wcslen(name) + 1) * sizeof(WCHAR));
+}
+
+/* PathIsRelative tests for a colon regardless of the preceding character.
+ * PathGetDriveNumber additionally requires a valid drive letter. */
+API(shlwapi, BOOL, PathIsRelativeA, (const char *path))
+{
+    return !path || !*path || (*path != '\\' && path[1] != ':');
+}
+
+API(shlwapi, BOOL, PathIsRelativeW, (const WCHAR *path))
+{
+    return !path || !*path || (*path != '\\' && path[1] != ':');
+}
+
+API(shlwapi, int, PathGetDriveNumberA, (const char *path))
+{
+    return path && is_alpha(*path) && path[1] == ':' ? ascii_lower(*path) - 'a' : -1;
+}
+
+API(shlwapi, int, PathGetDriveNumberW, (const WCHAR *path))
+{
+    return path && is_alpha(*path) && path[1] == ':' ? ascii_lower(*path) - 'a' : -1;
+}

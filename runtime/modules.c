@@ -1048,9 +1048,10 @@ API(kernel32, void *, GetProcAddress, (HMODULE h, const char *name))
         pthread_mutex_unlock(&loader_lock);
         mname = display_name(i);
     } else {
-        if (aw_fake_is(h))
-            r = aw_fake_proc(h, name, ord, by_ord);
-        mname = aw_fake_name(h);
+        /* aw_fake_proc already validates the handle under fake_lock. Only a
+         * diagnostic needs a second lookup for the module name. */
+        r = aw_fake_proc(h, name, ord, by_ord);
+        mname = NULL;
     }
     if (!r) {
         aw_set_last_error(ERR_PROC_NOT_FOUND);
@@ -1060,6 +1061,8 @@ API(kernel32, void *, GetProcAddress, (HMODULE h, const char *name))
                 snprintf(pn, sizeof pn, "#%u", ord);
             else
                 snprintf(pn, sizeof pn, "%s", name ? name : "");
+            if (i < 0)
+                mname = aw_fake_name(h);
             aw_log("GetProcAddress: procedure not found: %s!%s", mname ? mname : "?", pn);
         }
     }

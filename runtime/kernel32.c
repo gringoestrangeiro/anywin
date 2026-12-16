@@ -655,10 +655,12 @@ API(kernel32, DWORD, ExpandEnvironmentStringsA, (const char *src, char *dst, DWO
 /* modules                                                             */
 /* ------------------------------------------------------------------ */
 #define FAKE_MAGIC 0x46414b45u
+#define FAKE_EDATA_RVA 0x1000u
 typedef struct aw_fake_module {
     uint8_t *image; /* the HMODULE: PE headers and an export directory of the runtime's exports */
     size_t image_size;
     uint32_t magic;
+    uint32_t export_count;
     int refs;
     char name[64];
     struct aw_fake_module *next;
@@ -736,7 +738,7 @@ static aw_fake_module *fake_build(const char *name)
     char dllname[80];
     snprintf(dllname, sizeof dllname, "%s.dll", name);
 
-    const uint32_t edata = 0x1000;
+    const uint32_t edata = FAKE_EDATA_RVA;
     size_t esize = 40 + nexp * 10 + strlen(dllname) + 1 + strbytes;
     size_t total = (edata + esize + 0xfff) & ~(size_t)0xfff;
     uint8_t *img = low_image_alloc(total);
@@ -824,6 +826,7 @@ static aw_fake_module *fake_build(const char *name)
     }
     fm->image = img;
     fm->image_size = total;
+    fm->export_count = with_exports ? (uint32_t)nexp : 0;
     fm->magic = FAKE_MAGIC;
     fm->refs = 1;
     snprintf(fm->name, sizeof fm->name, "%s", name);
@@ -911,9 +914,28 @@ void *aw_fake_proc(const void *h, const char *name, uint32_t ord, int by_ord)
             snprintf(fn, sizeof fn, "%s", n);
         else
             snprintf(fn, sizeof fn, "#%u", ord);
-        return aw_find_export(fm->name, fn);
+        name = fn;
     }
-    return aw_find_export(fm->name, name);
+    if (!fm->export_count)
+        return aw_find_export(fm->name, name);
+
+    /* fake_build emits one address per sorted name in the same order. Search the
+     * existing read-only directory without building a second index. */
+    const uint32_t *ed = (const uint32_t *)(fm->image + FAKE_EDATA_RVA);
+    const uint32_t *addresses = (const uint32_t *)(fm->image + ed[7]);
+    const uint32_t *names = (const uint32_t *)(fm->image + ed[8]);
+    uint32_t lo = 0, hi = fm->export_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        int cmp = strcmp(name, (const char *)fm->image + names[mid]);
+        if (!cmp)
+            return (void *)((uintptr_t)fm->image + addresses[mid]);
+        if (cmp < 0)
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
+    return NULL;
 }
 
 /* ------------------------------------------------------------------ */

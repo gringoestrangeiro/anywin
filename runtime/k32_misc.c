@@ -575,6 +575,32 @@ API(kernel32, BOOL, FileTimeToSystemTime, (const FILETIME *ft, SYSTEMTIME *st))
     return TRUE;
 }
 
+BOOL WINAPI __aw_kernel32_SystemTimeToFileTime(const SYSTEMTIME *, FILETIME *);
+
+/* DOS timestamps are local calendar fields. The caller handles time zone conversion. */
+API(kernel32, BOOL, DosDateTimeToFileTime, (WORD date, WORD time, FILETIME *ft))
+{
+    SYSTEMTIME st = {1980 + (date >> 9), (date >> 5) & 15, 0, date & 31,
+                     time >> 11, (time >> 5) & 63, (time & 31) * 2, 0};
+    return __aw_kernel32_SystemTimeToFileTime(&st, ft);
+}
+
+API(kernel32, BOOL, FileTimeToDosDateTime, (const FILETIME *ft, WORD *date, WORD *time))
+{
+    if (!ft || !date || !time || ft->dwHighDateTime >= 0x80000000u)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    /* Round up to a two-second boundary before extracting fields, including date carry. */
+    FILETIME rounded;
+    uint64_t ticks = ft_value(*ft);
+    ft_store(&rounded, ticks + (20000000 - ticks % 20000000) % 20000000);
+    SYSTEMTIME st;
+    if (!__aw_kernel32_FileTimeToSystemTime(&rounded, &st) || st.wYear < 1980 || st.wYear > 2107)
+        return fail(ERR_INVALID_PARAMETER), FALSE;
+    *date = ((st.wYear - 1980) << 9) | (st.wMonth << 5) | st.wDay;
+    *time = (st.wHour << 11) | (st.wMinute << 5) | (st.wSecond >> 1);
+    return TRUE;
+}
+
 /* ---- directories ----------------------------------------------------------------- */
 static BOOL set_cwd(const char *win)
 {

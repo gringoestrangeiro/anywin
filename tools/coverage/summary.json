@@ -1,5 +1,5 @@
 {
- "generated": "2026-12-15T12:26:20Z",
+ "generated": "2026-12-16T22:37:59Z",
  "inventory": {
   "source": "Microsoft.Windows.SDK.Win32Metadata",
   "version": "71.0.45-preview",
@@ -10,40 +10,40 @@
   "functions": 18319
  },
  "win32_coverage": {
-  "implemented": 2388,
+  "implemented": 2415,
   "total": 18319,
-  "pct": 13.04
+  "pct": 13.18
  },
  "started_modules": {
-  "implemented": 2388,
+  "implemented": 2415,
   "total": 9083,
-  "pct": 26.29
+  "pct": 26.59
  },
  "runtime": {
-  "exports": 4144,
+  "exports": 4171,
   "modules": 51,
-  "matched": 2388,
+  "matched": 2415,
   "outside_inventory": 1756
  },
  "sample_imports": {
-  "covered": 2534,
-  "total": 2534,
+  "covered": 2563,
+  "total": 2563,
   "pct": 100.0
  },
- "sample_programs": 198,
+ "sample_programs": 203,
  "module_rows": [
   {
    "module": "kernel32",
    "apis": 1585,
-   "implemented": 663,
-   "pct": 41.83,
+   "implemented": 667,
+   "pct": 42.08,
    "started": true
   },
   {
    "module": "user32",
    "apis": 780,
-   "implemented": 436,
-   "pct": 55.9,
+   "implemented": 437,
+   "pct": 56.03,
    "started": true
   },
   {
@@ -103,17 +103,24 @@
    "started": true
   },
   {
+   "module": "oleaut32",
+   "apis": 405,
+   "implemented": 35,
+   "pct": 8.64,
+   "started": true
+  },
+  {
+   "module": "shlwapi",
+   "apis": 360,
+   "implemented": 32,
+   "pct": 8.89,
+   "started": true
+  },
+  {
    "module": "crypt32",
    "apis": 229,
    "implemented": 32,
    "pct": 13.97,
-   "started": true
-  },
-  {
-   "module": "oleaut32",
-   "apis": 405,
-   "implemented": 27,
-   "pct": 6.67,
    "started": true
   },
   {
@@ -142,13 +149,6 @@
    "apis": 45,
    "implemented": 22,
    "pct": 48.89,
-   "started": true
-  },
-  {
-   "module": "shlwapi",
-   "apis": 360,
-   "implemented": 18,
-   "pct": 5.0,
    "started": true
   },
   {
@@ -2739,6 +2739,12 @@
    "pct": 100.0
   },
   {
+   "program": "build/k32_calendar_x86_64/probe.exe",
+   "imports": 53,
+   "covered": 53,
+   "pct": 100.0
+  },
+  {
    "program": "build/k32_childprog/x86_64-i686/app/probe.exe",
    "imports": 67,
    "covered": 67,
@@ -2778,6 +2784,12 @@
    "program": "build/k32_dll_unbundled/x86_64/app/probe.exe",
    "imports": 52,
    "covered": 52,
+   "pct": 100.0
+  },
+  {
+   "program": "build/k32_export_lookup_x86_64/probe.exe",
+   "imports": 45,
+   "covered": 45,
    "pct": 100.0
   },
   {
@@ -3081,6 +3093,12 @@
    "pct": 100.0
   },
   {
+   "program": "build/oleaut32_safearray/x86_64/probe.exe",
+   "imports": 65,
+   "covered": 65,
+   "pct": 100.0
+  },
+  {
    "program": "build/perf_crt.exe",
    "imports": 50,
    "covered": 50,
@@ -3132,6 +3150,12 @@
    "program": "build/shell32_fileop/shell32_fileop.exe",
    "imports": 59,
    "covered": 59,
+   "pct": 100.0
+  },
+  {
+   "program": "build/shlwapi_paths_x86_64/probe.exe",
+   "imports": 64,
+   "covered": 64,
    "pct": 100.0
   },
   {
@@ -3300,6 +3324,12 @@
    "program": "build/user32_rawinput_probe.exe",
    "imports": 68,
    "covered": 68,
+   "pct": 100.0
+  },
+  {
+   "program": "build/user32_rect/x86_64/probe.exe",
+   "imports": 53,
+   "covered": 53,
    "pct": 100.0
   },
   {
